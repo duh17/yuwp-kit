@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - Adds `RemoteDictationEngine` in `DictationRemote`, driving any `DictationTransport` with a
   `DictationAudioSource` (pre-ready buffering, ready timeout, 16 kHz s16le PCM conversion,
