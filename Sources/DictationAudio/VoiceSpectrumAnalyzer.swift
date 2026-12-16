@@ -22,7 +22,7 @@ public final class VoiceSpectrumAnalyzer: @unchecked Sendable {
 
     public init() throws {
         guard let setup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2)) else {
-            throw VoiceInputError.internalError("Cannot allocate voice spectrum FFT")
+            throw DictationCaptureError.audioConverterFailed("Cannot allocate voice spectrum FFT")
         }
         self.setup = setup
         window = .allocate(capacity: Self.count)

@@ -177,7 +177,7 @@ public final class DictationAudioConverter {
         }
         if let error { throw error }
         guard status != .error else {
-            throw VoiceInputError.audioConverterFailed("Microphone audio conversion failed")
+            throw DictationCaptureError.audioConverterFailed("Microphone audio conversion failed")
         }
         return converted.frameLength > 0 ? converted : nil
     }
@@ -189,7 +189,7 @@ public final class DictationAudioConverter {
         guard let converter else { return }
         for _ in 0..<8 {
             guard let output = allocateBuffer(converter.outputFormat, 4_096) else {
-                throw VoiceInputError.audioConverterFailed("Cannot allocate microphone converter flush buffer")
+                throw DictationCaptureError.audioConverterFailed("Cannot allocate microphone converter flush buffer")
             }
             var error: NSError?
             let status = converter.convert(to: output, error: &error) { _, outStatus in
@@ -198,13 +198,13 @@ public final class DictationAudioConverter {
             }
             if let error { throw error }
             guard status != .error else {
-                throw VoiceInputError.audioConverterFailed("Microphone audio converter flush failed")
+                throw DictationCaptureError.audioConverterFailed("Microphone audio converter flush failed")
             }
             if output.frameLength > 0 {
                 guard try deliver(output) else { return }
             }
             if status != .haveData { return }
         }
-        throw VoiceInputError.audioConverterFailed("Microphone audio converter did not finish flushing")
+        throw DictationCaptureError.audioConverterFailed("Microphone audio converter did not finish flushing")
     }
 }

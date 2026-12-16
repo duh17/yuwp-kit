@@ -58,7 +58,7 @@ final class DictationInputQueue: @unchecked Sendable {
     init(format: AVAudioFormat, deliver: @escaping Deliver, lost: @escaping (Error) -> Void) throws {
         guard format.commonFormat == .pcmFormatFloat32, !format.isInterleaved, format.channelCount > 0,
               format.sampleRate > 0 else {
-            throw VoiceInputError.invalidAudioFormat("Microphone input is not deinterleaved Float32")
+            throw DictationCaptureError.invalidAudioFormat("Microphone input is not deinterleaved Float32")
         }
         let channels = Int(format.channelCount)
         let chunkFrames = max(1, Int(format.sampleRate * Self.chunkSeconds))
@@ -135,7 +135,7 @@ final class DictationInputQueue: @unchecked Sendable {
             if failed.load() {
                 if !reportedLoss {
                     reportedLoss = true
-                    lost(VoiceInputError.captureBufferOverflow)
+                    lost(DictationCaptureError.captureBufferOverflow)
                 }
                 if mode == .drain { break }
                 continue
@@ -154,7 +154,7 @@ final class DictationInputQueue: @unchecked Sendable {
                 guard let chunk = makeChunk(count, from: position) else {
                     reportedLoss = true
                     failed.store(true)
-                    lost(VoiceInputError.audioConverterFailed("Cannot allocate microphone input chunk"))
+                    lost(DictationCaptureError.audioConverterFailed("Cannot allocate microphone input chunk"))
                     if mode == .drain { break loop }
                     continue loop
                 }

@@ -181,7 +181,7 @@ struct DictationCaptureStartupTests {
         var running = false
         var starts = 0
         var polls = 0
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             try await DictationMicrophone.startWithFirstAudio(
                 start: { starts += 1; polls = 0; running = true },
                 hasAudio: { false }, isRunning: { running },
@@ -204,7 +204,7 @@ struct DictationCaptureStartupTests {
         var running = false
         var starts = 0
         var polls = 0
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             try await DictationMicrophone.startWithFirstAudio(
                 start: { starts += 1; polls = 0; running = true },
                 hasAudio: { false }, isRunning: { running },
@@ -229,14 +229,14 @@ struct DictationCaptureStartupTests {
         var running = false
         var starts = 0
         var polls = 0
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             try await DictationMicrophone.startWithFirstAudio(
                 start: {
                     starts += 1
                     polls = 0
                     if starts == 1 {
                         routeChanged = true
-                        throw VoiceInputError.audioCaptureUnavailable
+                        throw DictationCaptureError.audioCaptureUnavailable
                     }
                     running = true
                 },
@@ -266,7 +266,7 @@ struct DictationCaptureStartupTests {
             start: {
                 starts += 1
                 polls = 0
-                if starts == 1 { throw VoiceInputError.audioCaptureUnavailable }
+                if starts == 1 { throw DictationCaptureError.audioCaptureUnavailable }
                 running = true
             },
             hasAudio: { starts == 3 }, isRunning: { running },
@@ -286,9 +286,9 @@ struct DictationCaptureStartupTests {
     @Test func headsetThatNeverArrivesFallsBackWithoutASecondBackoff() async {
         var starts = 0
         var backoffs = 0
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             try await DictationMicrophone.startWithFirstAudio(
-                start: { starts += 1; throw VoiceInputError.audioCaptureUnavailable },
+                start: { starts += 1; throw DictationCaptureError.audioCaptureUnavailable },
                 hasAudio: { false }, isRunning: { false },
                 stop: {},
                 isCancelled: { false },
@@ -397,7 +397,7 @@ struct DictationCaptureStartupTests {
                 starts += 1
                 if starts == 1 {
                     clock = clock.advanced(by: .milliseconds(40))
-                    throw VoiceInputError.audioCaptureUnavailable
+                    throw DictationCaptureError.audioCaptureUnavailable
                 }
                 clock = clock.advanced(by: .milliseconds(120))
             },
@@ -523,7 +523,7 @@ struct DictationMicrophoneOwnerTests {
         let capture = DictationMicrophone(hfpRoute: { .notPreferred })
         var engines: [FakeCaptureEngine] = []
         var abandoned = 0
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             try await capture.start(
                 waitForPreferredRoute: true, isCancelled: { false },
                 makeEngine: {
@@ -589,7 +589,7 @@ struct DictationMicrophoneOwnerTests {
         )
         var engines: [FakeCaptureEngine] = []
         var polls = 0
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             try await capture.start(
                 waitForPreferredRoute: true, isCancelled: { false },
                 makeEngine: {
@@ -597,7 +597,7 @@ struct DictationMicrophoneOwnerTests {
                     if engines.isEmpty {
                         engines.append(FakeCaptureEngine())
                         routeChanged = true
-                        throw VoiceInputError.audioCaptureUnavailable
+                        throw DictationCaptureError.audioCaptureUnavailable
                     }
                     let engine = FakeCaptureEngine()
                     engines.append(engine)
@@ -913,7 +913,7 @@ struct DictationInputQueueTests {
         }
         release.signal()
         queue.finish(drain: true)
-        #expect(losses.withLock { $0 } == [String(describing: VoiceInputError.captureBufferOverflow)])
+        #expect(losses.withLock { $0 } == [String(describing: DictationCaptureError.captureBufferOverflow)])
     }
 }
 
@@ -986,9 +986,9 @@ struct DictationCaptureBoundedWaitTests {
     @Test func anOperationInTimeKeepsItsResultAndError() async throws {
         let value: Int? = try await DictationMicrophone.waitAtMost(.seconds(5)) { 7 }
         #expect(value == 7)
-        await #expect(throws: VoiceInputError.self) {
+        await #expect(throws: DictationCaptureError.self) {
             _ = try await DictationMicrophone.waitAtMost(.seconds(5)) { () async throws -> Int in
-                throw VoiceInputError.audioCaptureUnavailable
+                throw DictationCaptureError.audioCaptureUnavailable
             }
         }
         let finished = await DictationMicrophone.finishes(within: .seconds(5)) {}
