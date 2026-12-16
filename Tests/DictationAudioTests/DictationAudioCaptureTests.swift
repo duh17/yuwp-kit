@@ -659,7 +659,7 @@ struct DictationMicrophoneOwnerTests {
                 },
                 sleep: { _ in
                     stopped = true
-                    capture.stop(flush: true)
+                    await capture.stop(flush: true)
                 }
             )
         }
@@ -677,7 +677,7 @@ struct DictationMicrophoneOwnerTests {
                 await Task.yield()
             }
         )
-        capture.stopEngineOnly(flush: true)
+        await capture.stopEngineOnly(flush: true)
         #expect(first.stops == [true])
 
         let second = FakeCaptureEngine()
@@ -917,7 +917,7 @@ struct DictationCaptureBoundedWaitTests {
         defer { engine.release() }
         capture._installEngineForTesting(engine)
         let started = ContinuousClock.now
-        capture.stop(flush: true)
+        await capture.stop(flush: true)
         #expect(started.duration(to: .now) < .seconds(2))
         #expect(!capture.isRunning)
         #expect(engine.didEnterStop(), "Stop did ask the engine to stop and flush")

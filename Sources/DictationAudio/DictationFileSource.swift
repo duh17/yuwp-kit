@@ -110,7 +110,7 @@ public final class DictationFileSource: DictationAudioSource {
         // A file has no hardware route to rebuild onto.
     }
 
-    public func stop(flush: Bool) {
+    public func stop(flush: Bool) async {
         guard !levelsFinished else { return }
         levelsFinished = true
         isStopping = true

@@ -102,7 +102,7 @@ public final class DictationMicrophone: DictationAudioSource {
         guard !cancelled, let feed, var format = captureFormat else {
             throw VoiceInputError.audioCaptureUnavailable
         }
-        stopCurrentEngine(flush: true)
+        await stopCurrentEngine(flush: true)
         format.waitForPreferredRoute = false
         if let session {
             routeInfo = try await session.prepareForCapture(format)
@@ -120,9 +120,9 @@ public final class DictationMicrophone: DictationAudioSource {
 
     /// Stops the engine (bounded by `engineStopLimit`) and ends `levels`. Called once the
     /// take has stopped or been cancelled.
-    public func stop(flush: Bool) {
+    public func stop(flush: Bool) async {
         cancelled = true
-        stopCurrentEngine(flush: flush)
+        await stopCurrentEngine(flush: flush)
         session?.captureEnded()
         finishLevels()
     }
@@ -187,13 +187,13 @@ public final class DictationMicrophone: DictationAudioSource {
     /// consumer. `levels` stays open for a rebuild. The engine stops off the main actor and
     /// Stop waits for it at most `engineStopLimit`: a dead engine or converter is left behind,
     /// and the consumer keeps what it already has.
-    private func stopCurrentEngine(flush: Bool) {
+    private func stopCurrentEngine(flush: Bool) async {
         levelTask?.cancel()
         levelTask = nil
         guard let engine else { return }
         self.engine = nil
         nonisolated(unsafe) let stopping = engine
-        let stopped = Self.finishesSync(within: engineStopLimit) { stopping.stop(flush: flush) }
+        let stopped = await Self.finishes(within: engineStopLimit) { stopping.stop(flush: flush) }
         if !stopped {
             log(.error, "Microphone did not stop in time; finishing without it", metadata: [
                 "flush": String(flush),
@@ -211,13 +211,13 @@ public final class DictationMicrophone: DictationAudioSource {
     }
 
     /// Stops only the engine, leaving `levels` open for a rebuild (the old stop seam).
-    func stopEngineOnly(flush: Bool) {
-        stopCurrentEngine(flush: flush)
+    func stopEngineOnly(flush: Bool) async {
+        await stopCurrentEngine(flush: flush)
     }
 
-    /// Ends `levels`. Called once the take's capture has stopped.
+    /// Releases the engine without a tail and ends `levels`.
     func finish() {
-        stopCurrentEngine(flush: false)
+        release()
         finishLevels()
     }
 
@@ -467,20 +467,6 @@ extension DictationMicrophone {
         (try? await waitAtMost(limit) { await operation() }) != nil
     }
 
-    /// Synchronous bounded wait for a blocking teardown; returns false when the limit passed.
-    nonisolated private static func finishesSync(
-        within limit: Duration,
-        _ operation: @escaping @Sendable () -> Void
-    ) -> Bool {
-        let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            operation()
-            done.signal()
-        }
-        let components = limit.components
-        let milliseconds = max(0, Int(components.seconds) * 1_000 + Int(components.attoseconds / 1_000_000_000_000_000))
-        return done.wait(timeout: .now() + .milliseconds(milliseconds)) == .success
-    }
 }
 
 private func elapsedMs(_ start: ContinuousClock.Instant, until end: ContinuousClock.Instant) -> Int {
@@ -671,9 +657,9 @@ extension DictationMicrophone {
     // periphery:ignore - starts the coordinator with a hardware-free capture engine
     public func _startForTesting(
         waitForPreferredRoute: Bool = false,
-        isCancelled: @escaping () -> Bool,
-        makeEngine: @escaping () throws -> any DictationCaptureEngine,
-        abandonAttempt: @escaping () -> Void = {},
+        isCancelled: () -> Bool,
+        makeEngine: () throws -> any DictationCaptureEngine,
+        abandonAttempt: () -> Void = {},
         sleep: ((Duration) async throws -> Void)? = nil
     ) async throws -> DictationStartTimings {
         try await start(
@@ -711,7 +697,10 @@ public extension DictationCaptureEngine {
 /// (`EXC_BREAKPOINT: Block was expected to execute on queue [com.apple.main-thread]`).
 final class LiveMicrophoneCapture: DictationCaptureEngine {
     let audioLevels: AsyncStream<DictationLevelFrame>
-    let hearsReadyHaptic: Bool
+    /// Read only by a take that plays the ready haptic, right after `start` on this engine and
+    /// route, so other takes never pay for the hardware and route queries.
+    lazy var hearsReadyHaptic: Bool = queryHearsReadyHaptic()
+    private let queryHearsReadyHaptic: @Sendable () -> Bool
     private let engine: AVAudioEngine
     private let feed: any DictationCaptureFeed
     private let queue: DictationInputQueue
@@ -776,7 +765,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
         queue: DictationInputQueue,
         audioLevels: AsyncStream<DictationLevelFrame>,
         levelContinuation: AsyncStream<DictationLevelFrame>.Continuation,
-        hearsReadyHaptic: Bool,
+        hearsReadyHaptic: @escaping @Sendable () -> Bool,
         startSteps: StartSteps,
         firstDelivery: FirstDelivery,
         hooks: DictationAudioHooks
@@ -786,7 +775,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
         self.queue = queue
         self.audioLevels = audioLevels
         self.levelContinuation = levelContinuation
-        self.hearsReadyHaptic = hearsReadyHaptic
+        queryHearsReadyHaptic = hearsReadyHaptic
         self.startSteps = startSteps
         self.firstDelivery = firstDelivery
         self.hooks = hooks
@@ -868,7 +857,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
             queue: queue,
             audioLevels: levelStream,
             levelContinuation: levelContinuation,
-            hearsReadyHaptic: hearsReadyHaptic(),
+            hearsReadyHaptic: hearsReadyHaptic,
             startSteps: steps,
             firstDelivery: firstDelivery,
             hooks: hooks

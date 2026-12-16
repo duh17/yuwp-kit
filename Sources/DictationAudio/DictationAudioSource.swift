@@ -90,7 +90,8 @@ public protocol DictationAudioSource: AnyObject {
     var metadata: [String: String] { get }
     /// The app's ready haptic is on and this capture records through the phone's own mic.
     var hearsReadyHaptic: Bool { get }
-    func stop(flush: Bool)
+    /// Stops the capture and ends `levels`; never waits on a dead engine past its limit.
+    func stop(flush: Bool) async
 }
 
 public extension DictationAudioSource {

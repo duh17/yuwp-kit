@@ -59,7 +59,7 @@ struct DictationFileSourceTests {
         while sink.frames < Int(16_000 * 0.35), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        source.stop(flush: true)
+        await source.stop(flush: true)
         #expect(sink.failures.isEmpty)
         #expect(sink.frames == Int(16_000 * 0.35))
     }
@@ -82,7 +82,7 @@ struct DictationFileSourceTests {
             clock.advance(by: .milliseconds(50))
             await Task.yield()
         }
-        source.stop(flush: true)
+        await source.stop(flush: true)
         #expect(sink.failures.isEmpty)
         #expect(sink.frames > 0)
     }
