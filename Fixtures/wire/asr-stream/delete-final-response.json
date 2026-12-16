@@ -4,5 +4,5 @@
   "active_text": "",
   "update_kind": "final",
   "is_final": true,
-  "batch_model": "cohere-transcribe-2b"
+  "batch_model": "cohere-transcribe-2"
 }

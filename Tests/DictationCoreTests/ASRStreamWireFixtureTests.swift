@@ -66,6 +66,23 @@ struct ASRStreamWireFixtureTests {
         }
     }
 
+    private static let fixtureDefs: [String: String] = [
+        "create-request-minimal.json": "CreateRequest",
+        "create-request-full.json": "CreateRequest",
+        "create-response.json": "CreateResponse",
+        "create-response-minimal.json": "CreateResponse",
+        "update-partial.json": "Update",
+        "update-partial-preview.json": "Update",
+        "update-segment-commit.json": "Update",
+        "update-endpointing.json": "Update",
+        "update-pause-pass-emoji.json": "Update",
+        "update-pause-pass-cjk.json": "Update",
+        "delete-final-response.json": "Update",
+        "delete-discard-response.json": "DiscardResponse",
+        "error-string.json": "ErrorResponse",
+        "error-invalid-request.json": "ErrorResponse",
+    ]
+
     @Test("Every fixture in Fixtures/wire/asr-stream round-trips through ASRStreamWire")
     func allFixturesRoundTrip() throws {
         let files = try FileManager.default
@@ -74,27 +91,10 @@ struct ASRStreamWireFixtureTests {
             .sorted()
 
         #expect(!files.isEmpty, "Expected fixture JSON files in Fixtures/wire/asr-stream")
-
-        let expectedKinds: [String: String] = [
-            "create-request-minimal.json": "CreateRequest",
-            "create-request-full.json": "CreateRequest",
-            "create-response.json": "CreateResponse",
-            "create-response-minimal.json": "CreateResponse",
-            "update-partial.json": "Update",
-            "update-segment-commit.json": "Update",
-            "update-endpointing.json": "Update",
-            "update-pause-pass-emoji.json": "Update",
-            "update-pause-pass-cjk.json": "Update",
-            "delete-final-response.json": "Update",
-            "delete-discard-response.json": "DiscardResponse",
-            "error-string.json": "ErrorResponse",
-            "error-invalid-request.json": "ErrorResponse",
-        ]
-
-        #expect(Set(files) == Set(expectedKinds.keys), "Every committed fixture file must be covered by round-trip tests")
+        #expect(Set(files) == Set(Self.fixtureDefs.keys), "Every committed fixture file must be covered by round-trip tests")
 
         for file in files {
-            switch expectedKinds[file] {
+            switch Self.fixtureDefs[file] {
             case "CreateRequest":
                 _ = try assertJSONRoundTrip(ASRStreamWire.CreateRequest.self, fixture: file)
             case "CreateResponse":
@@ -109,6 +109,136 @@ struct ASRStreamWireFixtureTests {
                 Issue.record("Unhandled fixture kind for \(file)")
             }
         }
+    }
+
+    @Test("Every fixture conforms to its schema $defs entry")
+    func fixturesConformToSchema() throws {
+        let schemaData = try loadFixture("schema.json")
+        let root = try #require(try JSONSerialization.jsonObject(with: schemaData) as? [String: Any])
+        let defs = try #require(root["$defs"] as? [String: Any])
+
+        for file in Self.fixtureDefs.keys.sorted() {
+            let defName = try #require(Self.fixtureDefs[file], "No $defs entry mapped for \(file)")
+            let schema = try #require(defs[defName] as? [String: Any], "Missing $defs.\(defName)")
+            let data = try loadFixture(file)
+            let object = try JSONSerialization.jsonObject(with: data)
+            let errors = Self.validate(value: object, schema: schema, defs: defs, path: file)
+            #expect(
+                errors.isEmpty,
+                "\(file) does not conform to $defs.\(defName):\n\(errors.joined(separator: "\n"))"
+            )
+        }
+    }
+
+    private static func validate(
+        value: Any,
+        schema: [String: Any],
+        defs: [String: Any],
+        path: String
+    ) -> [String] {
+        var errors: [String] = []
+
+        if let ref = schema["$ref"] as? String {
+            guard ref.hasPrefix("#/$defs/") else {
+                return ["\(path): unsupported $ref \(ref)"]
+            }
+            let name = String(ref.dropFirst("#/$defs/".count))
+            guard let target = defs[name] as? [String: Any] else {
+                return ["\(path): unresolved $ref \(ref)"]
+            }
+            errors.append(contentsOf: validate(value: value, schema: target, defs: defs, path: path))
+        }
+
+        if let oneOf = schema["oneOf"] as? [[String: Any]] {
+            let matches = oneOf.contains { branch in
+                validate(value: value, schema: branch, defs: defs, path: path).isEmpty
+            }
+            if !matches {
+                errors.append("\(path): value does not match any oneOf branch")
+            }
+        }
+
+        if let type = schema["type"] as? String {
+            switch type {
+            case "object":
+                guard let object = value as? [String: Any] else {
+                    errors.append("\(path): expected object")
+                    return errors
+                }
+                let properties = schema["properties"] as? [String: Any] ?? [:]
+                if let required = schema["required"] as? [String] {
+                    for key in required where object[key] == nil {
+                        errors.append("\(path): missing required key '\(key)'")
+                    }
+                }
+                for key in object.keys.sorted() {
+                    guard let propertySchema = properties[key] as? [String: Any] else {
+                        errors.append("\(path): key '\(key)' is not listed in properties")
+                        continue
+                    }
+                    errors.append(contentsOf: validate(
+                        value: object[key]!,
+                        schema: propertySchema,
+                        defs: defs,
+                        path: "\(path).\(key)"
+                    ))
+                }
+            case "array":
+                guard let array = value as? [Any] else {
+                    errors.append("\(path): expected array")
+                    return errors
+                }
+                if let itemSchema = schema["items"] as? [String: Any] {
+                    for (index, item) in array.enumerated() {
+                        errors.append(contentsOf: validate(
+                            value: item,
+                            schema: itemSchema,
+                            defs: defs,
+                            path: "\(path)[\(index)]"
+                        ))
+                    }
+                }
+            case "string":
+                guard let text = value as? String else {
+                    errors.append("\(path): expected string")
+                    return errors
+                }
+                if let enumValues = schema["enum"] as? [String], !enumValues.contains(text) {
+                    errors.append("\(path): '\(text)' is not one of \(enumValues)")
+                }
+            case "boolean":
+                if !isJSONBool(value) {
+                    errors.append("\(path): expected boolean")
+                }
+            case "integer":
+                if !isJSONInteger(value) {
+                    errors.append("\(path): expected integer")
+                }
+            case "number":
+                if !isJSONNumber(value) {
+                    errors.append("\(path): expected number")
+                }
+            default:
+                errors.append("\(path): unsupported schema type \(type)")
+            }
+        }
+        return errors
+    }
+
+    private static func isJSONBool(_ value: Any) -> Bool {
+        guard let number = value as? NSNumber else { return false }
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    private static func isJSONNumber(_ value: Any) -> Bool {
+        guard let number = value as? NSNumber else { return false }
+        return CFGetTypeID(number) != CFBooleanGetTypeID()
+    }
+
+    private static func isJSONInteger(_ value: Any) -> Bool {
+        guard let number = value as? NSNumber, isJSONNumber(number) else { return false }
+        let double = number.doubleValue
+        return double.isFinite && double.rounded() == double
     }
 
     @Test("Emoji pause_pass fixture UTF-16 offsets index the exact revised substring and diff marks")

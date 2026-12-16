@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://yuwp-kit.local/schemas/wire/asr-stream.schema.json",
   "title": "yuwp-asr HTTP Stream Wire Format",
-  "description": "JSON request and response payloads for the yuwp-asr HTTP streaming endpoint (/v1/audio/transcriptions/stream). Endpoints: POST /v1/audio/transcriptions/stream[?language=<hint>] (optional JSON CreateRequest -> CreateResponse), POST /v1/audio/transcriptions/stream/:session_id (raw PCM audio body -> Update), DELETE /v1/audio/transcriptions/stream/:session_id (finalize -> Update), DELETE /v1/audio/transcriptions/stream/:session_id?discard=true (cancel without final pass -> DiscardResponse). Audio units: raw signed 16-bit little-endian (s16le) PCM, 16 kHz (16000 Hz), mono (2 bytes per sample, 32000 bytes/s). Offset units: all text offsets (pause_pass.start_utf16, pause_pass.settled_prefix_utf16) are in UTF-16 code units indexing Update.text. Word timestamps (words[].start, words[].end) are in seconds from session start; words on feed responses is a delta of words newly committed since the previous response. Durations endpointing_ms and trailing_silence_ms are whole milliseconds. Compatibility: there is no wire-version field; additive fields are optional and readers must ignore unknown properties.",
+  "description": "JSON request and response payloads for the yuwp-asr HTTP streaming endpoint (/v1/audio/transcriptions/stream). Endpoints: POST /v1/audio/transcriptions/stream[?language=<hint>] (optional JSON CreateRequest -> CreateResponse), POST /v1/audio/transcriptions/stream/:session_id (raw PCM audio body -> Update), DELETE /v1/audio/transcriptions/stream/:session_id (finalize -> Update), DELETE /v1/audio/transcriptions/stream/:session_id?discard=true (cancel without final pass -> DiscardResponse). Audio units: raw signed 16-bit little-endian (s16le) PCM, 16 kHz (16000 Hz), mono (2 bytes per sample, 32000 bytes/s). Offset units: all text offsets (pause_pass.start_utf16, pause_pass.settled_prefix_utf16) are in UTF-16 code units indexing Update.text. Word timestamps (words[].start, words[].end) are in seconds from session start; words appear only on POST audio-append responses and are a delta of words newly committed since the previous response. Durations endpointing_ms and trailing_silence_ms are whole milliseconds. Compatibility: there is no wire-version field; additive fields are optional and readers must ignore unknown properties.",
   "$defs": {
     "StreamConfig": {
       "type": "object",
@@ -48,7 +48,7 @@
       "type": "object",
       "description": "HTTP 200 JSON body returned by POST /v1/audio/transcriptions/stream.",
       "additionalProperties": true,
-      "required": ["session_id"],
+      "required": ["session_id", "context_applied", "endpointing_applied"],
       "properties": {
         "session_id": {
           "type": "string",
@@ -119,9 +119,9 @@
     },
     "Update": {
       "type": "object",
-      "description": "HTTP 200 JSON body returned by POST /v1/audio/transcriptions/stream/:session_id (audio append, body is raw s16le 16 kHz mono PCM) and DELETE /v1/audio/transcriptions/stream/:session_id (stop/final).",
+      "description": "HTTP 200 JSON body returned by POST /v1/audio/transcriptions/stream/:session_id (audio append, body is raw s16le 16 kHz mono PCM) and DELETE /v1/audio/transcriptions/stream/:session_id (stop/final). text, committed_text, active_text, update_kind and is_final are always present.",
       "additionalProperties": true,
-      "required": ["text"],
+      "required": ["text", "committed_text", "active_text", "update_kind", "is_final"],
       "properties": {
         "text": {
           "type": "string",
@@ -148,7 +148,7 @@
         },
         "words": {
           "type": "array",
-          "description": "Timed words. On POST audio appends this is a delta containing only words committed since the previous response (omitted when none were newly committed). On DELETE final, if present, covers the take.",
+          "description": "Timed words. Appears only on POST audio appends: a delta containing only words committed since the previous response (omitted when none were newly committed). Absent on DELETE responses.",
           "items": {
             "$ref": "#/$defs/Word"
           }

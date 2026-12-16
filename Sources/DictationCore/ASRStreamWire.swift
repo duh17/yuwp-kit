@@ -8,8 +8,8 @@ import Foundation
 ///
 /// Units:
 /// - `PausePass.startUTF16` and `settledPrefixUTF16`: UTF-16 code units indexing `Update.text`.
-/// - `Word.start` and `Word.end`: seconds from session start (`Update.words` on audio append
-///   is a delta of words committed since the previous response).
+/// - `Word.start` and `Word.end`: seconds from session start (`Update.words` appears only on
+///   POST audio appends and is a delta of words committed since the previous response).
 /// - `StreamConfig.endpointingMs` and `Update.trailingSilenceMs`: whole milliseconds.
 /// - Audio request bodies: raw signed 16-bit little-endian (s16le) PCM, 16 kHz, mono.
 public enum ASRStreamWire {
@@ -58,13 +58,13 @@ public enum ASRStreamWire {
     /// HTTP 200 JSON body returned by `POST /v1/audio/transcriptions/stream`.
     public struct CreateResponse: Codable, Sendable, Equatable {
         public let sessionID: String
-        public let contextApplied: Bool?
-        public let endpointingApplied: Bool?
+        public let contextApplied: Bool
+        public let endpointingApplied: Bool
 
         public init(
             sessionID: String,
-            contextApplied: Bool? = nil,
-            endpointingApplied: Bool? = nil
+            contextApplied: Bool,
+            endpointingApplied: Bool
         ) {
             self.sessionID = sessionID
             self.contextApplied = contextApplied
@@ -177,12 +177,12 @@ public enum ASRStreamWire {
     /// and `DELETE /v1/audio/transcriptions/stream/:id`.
     public struct Update: Codable, Sendable, Equatable {
         public let text: String
-        public let committedText: String?
-        public let activeText: String?
-        public let updateKind: UpdateKind?
-        public let isFinal: Bool?
+        public let committedText: String
+        public let activeText: String
+        public let updateKind: UpdateKind
+        public let isFinal: Bool
         public let batchCorrected: Bool?
-        /// Timed words committed since the previous response (delta on feed).
+        /// Timed words committed since the previous response (delta on POST audio appends only).
         public let words: [Word]?
         public let speechActive: Bool?
         public let speechFinal: Bool?
@@ -194,10 +194,10 @@ public enum ASRStreamWire {
 
         public init(
             text: String,
-            committedText: String? = nil,
-            activeText: String? = nil,
-            updateKind: UpdateKind? = nil,
-            isFinal: Bool? = nil,
+            committedText: String,
+            activeText: String,
+            updateKind: UpdateKind,
+            isFinal: Bool,
             batchCorrected: Bool? = nil,
             words: [Word]? = nil,
             speechActive: Bool? = nil,
