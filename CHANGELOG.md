@@ -7,6 +7,11 @@
   model's text unchanged.
 - `dictation-replay`: removed `--dictionary` and the `--dict-*` flags, and the summary row's
   `dictionary` object.
+- The engine keeps its weight buffers GPU-resident (an `MTLResidencySet` on its command
+  queue). New `CohereEngine.refreshResidency()` (also a `CohereLiveEngine` requirement, no-op
+  by default): non-blocking and coalesced; call it while you expect to use the engine soon,
+  such as on each audio feed. The live session calls it every step.
+- `dictation-replay eval`: `--idle-s` and `--refresh-ms` to measure the idle gap.
 
 ## 0.1.0
 
