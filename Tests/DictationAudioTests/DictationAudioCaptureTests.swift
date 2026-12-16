@@ -1,5 +1,5 @@
 @preconcurrency import AVFoundation
-@testable import DictationAudio
+@_spi(Testing) @testable import DictationAudio
 import DictationCore
 import Foundation
 import Testing

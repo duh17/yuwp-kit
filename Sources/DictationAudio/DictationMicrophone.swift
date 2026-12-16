@@ -284,14 +284,14 @@ public final class DictationMicrophone: DictationAudioSource {
 extension DictationMicrophone {
     /// Longest wait between checks of the engine and route while first audio is awaited; the
     /// first audio itself ends the wait at once (`waitForAudio`).
-    nonisolated public static let firstAudioPollInterval: Duration = .milliseconds(10)
-    nonisolated public static let firstAudioPollAttempts = 100
+    nonisolated static let firstAudioPollInterval: Duration = .milliseconds(10)
+    nonisolated static let firstAudioPollAttempts = 100
 
     /// A route change that lands while the headset is still pending and does not
     /// bring it in (device logs: a built-in route change within ~230 ms, HFP never
     /// arrives) means the headset is not coming.
     /// See `startWithFirstAudio(waitForPreferredRoute:)`.
-    nonisolated public static func settlingRoute(
+    nonisolated static func settlingRoute(
         _ route: DictationPreferredRoute,
         routeChangedSinceWaitBegan: Bool
     ) -> DictationPreferredRoute {
@@ -442,7 +442,7 @@ extension DictationMicrophone {
     /// engine, socket or converter (work that ignores cancellation, like a blocked call, is
     /// left behind). Cancelling the caller cancels the operation. Errors the operation throws
     /// in time are rethrown.
-    nonisolated public static func waitAtMost<T: Sendable>(
+    nonisolated static func waitAtMost<T: Sendable>(
         _ limit: Duration,
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T? {
@@ -468,7 +468,7 @@ extension DictationMicrophone {
     }
 
     /// False when `operation` did not finish within `limit`.
-    nonisolated public static func finishes(
+    nonisolated static func finishes(
         within limit: Duration,
         _ operation: @escaping @Sendable () async -> Void
     ) async -> Bool {
@@ -554,104 +554,26 @@ extension DictationMicrophone {
             channels: 1,
             interleaved: false
         ) else {
-            throw VoiceInputError.invalidAudioFormat("Cannot create 16kHz mono format")
+            throw DictationCaptureError.invalidAudioFormat("Cannot create 16kHz mono format")
         }
         return format
     }
 
     nonisolated public static func validateInputFormat(_ format: AVAudioFormat) throws {
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw VoiceInputError.invalidAudioFormat("Microphone input format unavailable")
+            throw DictationCaptureError.invalidAudioFormat("Microphone input format unavailable")
         }
     }
 
-    nonisolated public static var captureOverflowError: VoiceInputError {
-        .captureBufferOverflow
-    }
-
-    nonisolated public static func enqueueCaptureInput<Element: Sendable>(
-        _ input: Element,
-        into continuation: AsyncStream<Element>.Continuation,
-        events: AsyncThrowingStream<DictationEvent, Error>.Continuation
-    ) -> Bool {
-        switch continuation.yield(input) {
-        case .enqueued:
-            return true
-        case .dropped:
-            // Lost speech cannot be repaired by rebuilding a microphone. Latch
-            // the failure now; a consumer that resumes must not revive this take.
-            // Publish the error before ending input; otherwise a results task
-            // could win the race by finishing events successfully.
-            events.finish(throwing: captureOverflowError)
-            continuation.finish()
-            return false
-        case .terminated:
-            return false
-        @unknown default:
-            events.finish(throwing: captureOverflowError)
-            continuation.finish()
-            return false
-        }
-    }
-
-    nonisolated public static func failCaptureConversion<Element: Sendable>(
-        _ error: Error,
-        into continuation: AsyncStream<Element>.Continuation,
-        events: AsyncThrowingStream<DictationEvent, Error>.Continuation
-    ) {
-        // Publish before closing input: server finalization must not win with a
-        // successful but incomplete transcript. Closing input also prevents a later
-        // healthy buffer from restoring this take's delivery heartbeat.
-        events.finish(throwing: error)
-        continuation.finish()
-    }
-
-    /// Port types only: never upload Bluetooth names or hardware identifiers.
-    nonisolated public static func sessionRouteMetadata() -> [String: String] {
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        return [
-            "category": session.category.rawValue,
-            "mode": session.mode.rawValue,
-            "session_hz": String(session.sampleRate),
-            "input_ports": session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","),
-            "output_ports": session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","),
-        ]
-        #else
-        return [:]
-        #endif
-    }
-
-    /// Port types only, like `sessionRouteMetadata`.
-    nonisolated public static func preferredInputMetadata() -> [String: String] {
-        #if os(iOS)
-        var metadata = sessionRouteMetadata()
-        metadata["preferred_input_port"] = AVAudioSession.sharedInstance().preferredInput?.portType.rawValue ?? "none"
-        return metadata
-        #else
-        return [:]
-        #endif
-    }
-
-    nonisolated static func captureMetadata(engine: AVAudioEngine) -> [String: String] {
+    nonisolated static func engineMetadata(engine: AVAudioEngine) -> [String: String] {
         let input = engine.inputNode.inputFormat(forBus: 0)
         // Do not access outputNode for diagnostics: it is created on demand
-        // and can change this input-only graph. Read session output state instead.
-        var metadata = [
+        // and can change this input-only graph. The session adds its output state.
+        return [
             "input_hz": String(input.sampleRate),
             "input_channels": String(input.channelCount),
             "engine_running": String(engine.isRunning),
         ]
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        metadata["category"] = session.category.rawValue
-        metadata["mode"] = session.mode.rawValue
-        metadata["session_hz"] = String(session.sampleRate)
-        metadata["session_output_channels"] = String(session.outputNumberOfChannels)
-        metadata["input_ports"] = session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
-        metadata["output_ports"] = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-        #endif
-        return metadata
     }
 }
 
@@ -659,12 +581,12 @@ extension DictationMicrophone {
 
 extension DictationMicrophone {
     // periphery:ignore - installs a hardware-free engine so Stop's tail flush runs without a microphone
-    public func _installEngineForTesting(_ engine: any DictationCaptureEngine) {
+    @_spi(Testing) public func _installEngineForTesting(_ engine: any DictationCaptureEngine) {
         self.engine = engine
     }
 
     // periphery:ignore - starts the coordinator with a hardware-free capture engine
-    public func _startForTesting(
+    @_spi(Testing) public func _startForTesting(
         waitForPreferredRoute: Bool = false,
         isCancelled: () -> Bool,
         makeEngine: () throws -> any DictationCaptureEngine,
