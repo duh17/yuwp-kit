@@ -60,8 +60,9 @@ To work against a local checkout without a tag:
 
 - **Oppi:** `YUWPKIT_PATH=~/workspace/yuwp-kit clients/apple/scripts/generate-project.sh`
   (arrives with Oppi's switch to the kit).
-- **Yuwp:** `swift package edit YuwpKit --path ~/workspace/yuwp-kit`, then
-  `swift package unedit YuwpKit`.
+- **Yuwp:** `swift package edit yuwp-kit --path ~/workspace/yuwp-kit`, then
+  `swift package unedit yuwp-kit`. SwiftPM names the package after its URL, and `edit`
+  resolves the pinned tag first, so the tag must already be on GitHub.
 
 A shared change lands here first and is tagged; each app then bumps its pin on its own.
 
