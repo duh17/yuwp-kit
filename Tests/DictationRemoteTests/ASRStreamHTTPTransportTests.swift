@@ -1,5 +1,5 @@
 import DictationCore
-import DictationRemote
+@testable import DictationRemote
 import Foundation
 import Testing
 
@@ -392,6 +392,7 @@ struct ASRStreamHTTPTransportTests {
         try await transport.sendAudio(Data([0x00, 0x01]))
         transport.cancel()
         transport.cancel() // idempotent
+        await transport.waitForPendingDiscard()
 
         let events = await eventsTask.value
         #expect(events.count == 1)
@@ -442,6 +443,7 @@ struct ASRStreamHTTPTransportTests {
             try await transport.sendAudio(Data([0x01, 0x02]))
         }
         transport.cancel()
+        await transport.waitForPendingDiscard()
 
         let events = await eventsTask.value
         #expect(events.count == 1)
@@ -598,6 +600,7 @@ struct ASRStreamHTTPTransportTests {
         let discardRequest = await discardIterator.next()
         #expect(discardRequest?.method == "DELETE")
         #expect(discardRequest?.query == "discard=true")
+        await transport.waitForPendingDiscard()
     }
 
     @Test("stop waits for an in-flight send and keeps its words")

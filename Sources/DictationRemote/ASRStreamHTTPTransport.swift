@@ -70,6 +70,8 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         var audioLost = false
         var sendTail: Task<Void, Error>?
         var inFlightRequests: [UUID: Task<Data, Error>] = [:]
+        var discardTask: Task<Void, Never>?
+        var discardRequest: URLSessionDataTask?
     }
 
     private let baseStreamURL: URL
@@ -98,6 +100,14 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
     }
 
     deinit {
+        let pending = withLock { state -> (Task<Void, Never>?, URLSessionDataTask?) in
+            let pending = (state.discardTask, state.discardRequest)
+            state.discardTask = nil
+            state.discardRequest = nil
+            return pending
+        }
+        pending.0?.cancel()
+        pending.1?.cancel()
         updatesContinuation.finish()
     }
 
@@ -282,6 +292,12 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         if let sessionToDiscard {
             fireDiscard(sessionID: sessionToDiscard)
         }
+    }
+
+    /// Waits for the best-effort discard request started by `cancel()` to finish, if any.
+    func waitForPendingDiscard() async {
+        let task = withLock { $0.discardTask }
+        await task?.value
     }
 
     // MARK: - Helpers
@@ -471,16 +487,27 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         return data
     }
 
-    /// Fires a best-effort `DELETE .../:id?discard=true` that outlives the transport instance.
+    /// Starts a tracked best-effort `DELETE .../:id?discard=true`, cancelled on deinit.
     private func fireDiscard(sessionID: String) {
         guard let discardURL = try? makeSessionURL(sessionID: sessionID, discard: true) else { return }
         var request = URLRequest(url: discardURL)
         request.httpMethod = "DELETE"
         request.timeoutInterval = Self.discardTimeout
-        let session = self.session
-        Task.detached(priority: .utility) {
-            _ = try? await session.data(for: request)
+
+        let (finished, continuation) = AsyncStream.makeStream(of: Void.self)
+        let dataTask = session.dataTask(with: request) { _, _, _ in
+            continuation.finish()
         }
+        let task = Task {
+            for await _ in finished {}
+        }
+        withLock { state in
+            state.discardTask?.cancel()
+            state.discardRequest?.cancel()
+            state.discardTask = task
+            state.discardRequest = dataTask
+        }
+        dataTask.resume()
     }
 
     private static func resolveBaseStreamURL(from endpoint: URL) -> URL {

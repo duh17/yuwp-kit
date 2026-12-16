@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Fixes a crash when cancelling `ASRStreamHTTPTransport` while its session is torn down: the discard request is now tracked and awaited before teardown.
+
 ## 0.3.0
 
 - Adds the `asr-stream` HTTP wire JSON Schema and fixtures (`Fixtures/wire/asr-stream/`,
