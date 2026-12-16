@@ -37,7 +37,7 @@ swift_build_test() {
 
 xcode_compile() {
   local scheme destination
-  for scheme in CohereKit DictationCore DictationRemote DictationTesting; do
+  for scheme in CohereKit DictationCore DictationAudio DictationRemote DictationTesting; do
     for destination in "generic/platform=iOS" "generic/platform=iOS Simulator" "generic/platform=macOS,variant=Mac Catalyst"; do
       echo "== $scheme $destination"
       xcodebuild build -scheme "$scheme" -destination "$destination" \
@@ -100,7 +100,7 @@ dependency_guard() {
 }
 
 step "1 swift build + swift test" 1-swift swift_build_test
-step "2 xcodebuild CohereKit, DictationCore, DictationRemote, DictationTesting (iOS, iOS Simulator, Mac Catalyst)" 2-xcodebuild xcode_compile
+step "2 xcodebuild CohereKit, DictationCore, DictationAudio, DictationRemote, DictationTesting (iOS, iOS Simulator, Mac Catalyst)" 2-xcodebuild xcode_compile
 step "3 asr-stream fixture round-trip" 3-wire-fixtures wire_fixtures
 step "4 trace replay" 4-trace trace_replay
 step "5 metallibs match a fresh --all build" 5-metallib metallib_check

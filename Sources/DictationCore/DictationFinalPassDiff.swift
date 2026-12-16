@@ -556,14 +556,14 @@ public struct DictationFinalPassDiff: Equatable, Sendable {
 }
 
 /// How much of a take's committed live text its final text kept, as numbers only.
-public struct DictationLiveRetention: Equatable, Sendable {
+public struct DictationLiveRetention: Equatable, Sendable, Codable {
     /// Committed live words shown at stop; CJK and kana count per character.
     public let committedWords: Int
     /// The longest run of contiguous committed words the final text lacks, or nil when the
     /// take is too long to align within the budget.
     public let missingRunMax: Int?
 
-    init(committedWords: Int, missingRunMax: Int?) {
+    public init(committedWords: Int, missingRunMax: Int?) {
         self.committedWords = committedWords
         self.missingRunMax = missingRunMax
     }

@@ -15,6 +15,7 @@ let package = Package(
     products: [
         .library(name: "CohereKit", targets: ["CohereKit"]),
         .library(name: "DictationCore", targets: ["DictationCore"]),
+        .library(name: "DictationAudio", targets: ["DictationAudio"]),
         .library(name: "DictationRemote", targets: ["DictationRemote"]),
         .library(name: "DictationTesting", targets: ["DictationTesting"]),
         .executable(name: "dictation-replay", targets: ["dictation-replay"]),
@@ -37,6 +38,11 @@ let package = Package(
         ),
         // Shared dictation types: Foundation only, no dependencies.
         .target(name: "DictationCore"),
+        // Microphone and file audio sources, capture feed and conversion.
+        .target(
+            name: "DictationAudio",
+            dependencies: ["DictationCore"]
+        ),
         // Remote dictation HTTP transport over yuwp-asr; Foundation only (no AVFoundation).
         .target(
             name: "DictationRemote",
@@ -58,6 +64,10 @@ let package = Package(
         .testTarget(
             name: "DictationCoreTests",
             dependencies: ["DictationCore", "DictationTesting"]
+        ),
+        .testTarget(
+            name: "DictationAudioTests",
+            dependencies: ["DictationAudio", "DictationCore", "DictationTesting"]
         ),
         .testTarget(
             name: "DictationRemoteTests",

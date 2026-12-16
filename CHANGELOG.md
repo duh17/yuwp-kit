@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Adds `DictationAudio` (microphone and file audio sources, capture feed, converter and
+  spectrum levels) and the dictation engine protocol types in `DictationCore`.
+
 ## 0.3.1
 
 - Fixes a crash when cancelling `ASRStreamHTTPTransport` while its session is torn down: the discard request is now tracked and awaited before teardown.
