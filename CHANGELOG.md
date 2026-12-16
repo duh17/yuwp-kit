@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Adds the `asr-stream` HTTP wire JSON Schema and fixtures (`Fixtures/wire/asr-stream/`,
+  including UTF-16 `pause_pass` offsets), `ASRStreamWire` and `DictationTransport` in
+  `DictationCore`, and the `DictationRemote` product (`ASRStreamHTTPTransport`).
+
 ## 0.2.0
 
 - Adds `DictationCore`: shared dictation events, take state, correction phases, text rules,

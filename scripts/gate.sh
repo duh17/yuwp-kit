@@ -3,8 +3,8 @@
 # before every tag. Hosted macOS runners have no Metal 4.
 #
 # Runs every step, prints one PASS/FAIL line per step, and exits non-zero if any failed.
-# Step logs go to .build/gate/. Step 3 (asr-stream fixture round-trip) arrives with the
-# slice that adds those fixtures; step 4 replays text traces through DictationCore.
+# Step logs go to .build/gate/. Step 3 round-trips the asr-stream wire fixtures through
+# DictationCore; step 4 replays text traces through DictationCore.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,13 +37,17 @@ swift_build_test() {
 
 xcode_compile() {
   local scheme destination
-  for scheme in CohereKit DictationCore DictationTesting; do
+  for scheme in CohereKit DictationCore DictationRemote DictationTesting; do
     for destination in "generic/platform=iOS" "generic/platform=iOS Simulator" "generic/platform=macOS,variant=Mac Catalyst"; do
       echo "== $scheme $destination"
       xcodebuild build -scheme "$scheme" -destination "$destination" \
         -derivedDataPath "$ROOT/.build/xcode" -quiet || return 1
     done
   done
+}
+
+wire_fixtures() {
+  swift test --filter ASRStreamWireFixtureTests
 }
 
 trace_replay() {
@@ -96,7 +100,8 @@ dependency_guard() {
 }
 
 step "1 swift build + swift test" 1-swift swift_build_test
-step "2 xcodebuild CohereKit, DictationCore, DictationTesting (iOS, iOS Simulator, Mac Catalyst)" 2-xcodebuild xcode_compile
+step "2 xcodebuild CohereKit, DictationCore, DictationRemote, DictationTesting (iOS, iOS Simulator, Mac Catalyst)" 2-xcodebuild xcode_compile
+step "3 asr-stream fixture round-trip" 3-wire-fixtures wire_fixtures
 step "4 trace replay" 4-trace trace_replay
 step "5 metallibs match a fresh --all build" 5-metallib metallib_check
 step "6 weights guard" 6-weights weights_guard
