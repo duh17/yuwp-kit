@@ -13,6 +13,7 @@ import Dispatch
 import Foundation
 import Metal
 import OSLog
+import os
 
 private let cohereEngineLogger = Logger(subsystem: "dev.chenda.CohereKit", category: "CohereEngine")
 
@@ -60,8 +61,14 @@ public actor CohereEngine: CohereLiveEngine {
     private let frontEnd = CohereAudioFrontEnd()
     private let weightStore: CohereWeightStore
     private let commandQueue: MTLCommandQueue
-    /// The weight buffers, attached to `commandQueue`. `MTLResidencySet` is thread-safe.
+    /// The weight buffers, attached to `commandQueue`. `MTLResidencySet` methods are not
+    /// thread-safe: after load, every call on it runs on `residencyQueue`.
     nonisolated(unsafe) private let residencySet: MTLResidencySet
+    /// Serial queue for residency-set calls. `requestResidency()` can block in the kernel
+    /// under memory pressure, so it never runs on a caller's thread.
+    private let residencyQueue = DispatchSerialQueue(label: "dev.chenda.CohereKit.residency", qos: .utility)
+    /// True while a residency request is queued or running; further refreshes skip.
+    private let residencyRequestPending = OSAllocatedUnfairLock(initialState: false)
     private let encoderRunner: CohereEncoderRunner
     private let decoderRunner: CohereDecoderRunner
 
@@ -98,21 +105,39 @@ public actor CohereEngine: CohereLiveEngine {
         self.encoderRunner = loaded.encoderRunner
         self.decoderRunner = loaded.decoderRunner
         self.wordTimer = loaded.wordTimer
+        refreshResidency()
     }
 
     deinit {
-        commandQueue.removeResidencySet(residencySet)
-        residencySet.endResidency()
+        // Queued behind any in-flight request, so teardown never races it.
+        nonisolated(unsafe) let set = residencySet
+        let queue = commandQueue
+        residencyQueue.async {
+            queue.removeResidencySet(set)
+            set.endResidency()
+        }
     }
 
     /// Asks Metal to keep the weights in GPU memory. The system drops an idle engine's
     /// weights from GPU residency after a few seconds, and the next pass's first command
     /// buffer then waits for them. Call this while you expect to use the engine soon: on each
-    /// audio feed or live step, or when a take starts. It is cheap (about 10 µs) and safe to
-    /// call often, from any thread. The engine runs no timer of its own, so the weights may
-    /// still drop while nobody calls it.
+    /// audio feed or live step, or when a take starts. It never blocks and is safe to call
+    /// often, from any thread: the request runs on the engine's own utility queue, and a call
+    /// made while a request is still queued or running is dropped. The engine runs no timer
+    /// of its own, so the weights may still drop while nobody calls it.
     nonisolated public func refreshResidency() {
-        residencySet.requestResidency()
+        let claimed = residencyRequestPending.withLock { pending in
+            guard !pending else { return false }
+            pending = true
+            return true
+        }
+        guard claimed else { return }
+        nonisolated(unsafe) let set = residencySet
+        let pending = residencyRequestPending
+        residencyQueue.async {
+            set.requestResidency()
+            pending.withLock { $0 = false }
+        }
     }
 
     private static func loadComponents(modelDirectory: URL, metallibURL: URL) throws -> LoadedComponents {
@@ -153,7 +178,6 @@ public actor CohereEngine: CohereLiveEngine {
         let residencySet = try device.makeResidencySet(descriptor: residencyDescriptor)
         residencySet.addAllocations(store.buffers)
         residencySet.commit()
-        residencySet.requestResidency()
         queue.addResidencySet(residencySet)
         let encoder = try CohereEncoderRunner(config: config, store: store, device: device, library: library)
         let decoder = try CohereDecoderRunner(
