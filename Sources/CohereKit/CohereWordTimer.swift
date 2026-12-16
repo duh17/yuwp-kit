@@ -183,7 +183,7 @@ public struct CohereWordTimer: CohereLiveWordTiming, Sendable {
             .folding(options: .caseInsensitive, locale: nil)
     }
 
-    func labeled(_ words: [String]) -> CohereWordTargets {
+    private func labeled(_ words: [String]) -> CohereWordTargets {
         words.map { word in
             let folded = Self.foldForAlignment(word)
             let labels = alignmentTokenizer.encode(text: folded)
