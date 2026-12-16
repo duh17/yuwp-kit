@@ -43,10 +43,10 @@ let package = Package(
             name: "DictationAudio",
             dependencies: ["DictationCore"]
         ),
-        // Remote dictation HTTP transport over yuwp-asr; Foundation only (no AVFoundation).
+        // Remote dictation engine and yuwp-asr HTTP transport.
         .target(
             name: "DictationRemote",
-            dependencies: ["DictationCore"]
+            dependencies: ["DictationCore", "DictationAudio"]
         ),
         // Trace rows and a manual clock for deterministic tests.
         .target(
@@ -71,7 +71,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DictationRemoteTests",
-            dependencies: ["DictationCore", "DictationRemote"]
+            dependencies: ["DictationAudio", "DictationCore", "DictationRemote", "DictationTesting"]
         ),
         .testTarget(
             name: "DictationTestingTests",

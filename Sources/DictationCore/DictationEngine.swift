@@ -255,10 +255,16 @@ public protocol DictationEngineSession: AnyObject {
     var metrics: DictationEngineMetrics? { get }
     var finalPassReport: DictationFinalPassReport { get }
     var keptAudio: DictationKeptAudio? { get }
+    /// Whole-take timed words returned by the final pass, read after `stop()`.
+    var finalWords: [DictationWord]? { get }
     /// May return before ready; the mic runs first.
     func start() async throws -> DictationStartTimings
     /// Route change; Apple keeps its analyzer input open.
     func rebuildCapture() async throws
     func stop() async
     func cancel() async
+}
+
+public extension DictationEngineSession {
+    var finalWords: [DictationWord]? { nil }
 }

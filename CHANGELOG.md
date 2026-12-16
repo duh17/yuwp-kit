@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Adds `RemoteDictationEngine` in `DictationRemote`, driving any `DictationTransport` with a
+  `DictationAudioSource` (pre-ready buffering, ready timeout, 16 kHz s16le PCM conversion,
+  empty-final live-text preservation, and kept-audio offline fallback on mid-take loss), and
+  adds `finalWords` to `DictationEngineSession`.
+
 ## 0.5.0
 
 - Adds dictionary biasing to `CohereKit`: `CohereBias(phrases:weight:budget:firstTokenCap:cooldown:)`
