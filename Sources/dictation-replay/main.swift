@@ -3,7 +3,10 @@
 //
 // Usage:
 //   CohereBench convert <snapshot> <out>
-//   CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>]
+//   CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>] [--idle-s <s>] [--refresh-ms <n>]
+//     --idle-s: leave the engine unused this long before each clip, so each clip's
+//       encoder time shows the GPU-residency wait after an idle gap (default 0).
+//     --refresh-ms: call `refreshResidency()` this often during the gap, as a live feed would.
 //   CohereBench word-times <model> <manifest.jsonl> [--out <out.jsonl>] [--mode verbatim|clean] [--metallib <path>]
 //   CohereBench --word-times <manifest.jsonl> --model <model> [--out <out.jsonl>] [--mode verbatim|clean] [--metallib <path>]
 //   CohereBench encode-tokens <model-or-snapshot> <input.jsonl>
@@ -545,7 +548,9 @@ func runEval(
     outPath: String,
     defaultMode: String,
     metallibPath: String?,
-    limit: Int?
+    limit: Int?,
+    idleSeconds: Double = 0,
+    refreshMs: Int? = nil
 ) async throws {
     let support = CohereDeviceSupport.current()
     let metalDevice = MTLCreateSystemDefaultDevice()
@@ -606,6 +611,16 @@ func runEval(
         }
         let audioSec = Double(samples.count) / Double(CohereAudioFrontEnd.sampleRate)
         let mode = row.mode ?? defaultMode
+
+        let idleEnd = ContinuousClock.now + .seconds(idleSeconds)
+        while ContinuousClock.now < idleEnd {
+            var wake = idleEnd
+            if let refreshMs {
+                engine.refreshResidency()
+                wake = min(wake, .now + .milliseconds(refreshMs))
+            }
+            try await Task.sleep(until: wake)
+        }
 
         let hyp = try await engine.transcribe(samples: samples, language: row.language, mode: mode)
         let timings = await engine.lastTimings
@@ -1639,7 +1654,7 @@ func runTestQ8Kernel(metallibPath: String?) throws {
 
 let args = Array(CommandLine.arguments.dropFirst())
 if args.isEmpty {
-    fputs("Usage:\n  CohereBench convert <snapshot> <out>\n  CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>]\n  CohereBench live <model> <manifest.jsonl> [--mode verbatim|clean] [--out-dir <dir>] [--limit <N>] [--metallib <path>] [--speech-rms <threshold>] [--preferred <codes>] [--chunk-ms <n>] [--evidence] [--veto-step-ctc-window <T|off>] [--veto-word-ctc <T>] [--silero-probs <jsonl> --veto-silero <T>] [--silero-pause <on|off>] [--silero-model <path>] [--pause-pre-roll-ms <n>] [--pause-off-frames <n>] [--pause-on-frames <n>] [--variant <name> <setting flags>]...\n  CohereBench --live <manifest.jsonl> [--model <model>] [--mode verbatim|clean] [--out-dir <dir>] [--limit <N>] [--metallib <path>] [--speech-rms <threshold>] [--preferred <codes>] [--chunk-ms <n>] [--evidence] [--veto-step-ctc-window <T|off>] [--veto-word-ctc <T>] [--silero-probs <jsonl> --veto-silero <T>] [--silero-pause <on|off>] [--silero-model <path>] [--pause-pre-roll-ms <n>] [--pause-off-frames <n>] [--pause-on-frames <n>] [--variant <name> <setting flags>]...\n  CohereBench word-times <model> <manifest.jsonl> [--out <out.jsonl>] [--mode verbatim|clean] [--metallib <path>]\n  CohereBench encode-tokens <model-or-snapshot> <input.jsonl>\n  CohereBench eval-heads <model> <timing_hidden.bin> <boundary_hidden.bin> <features.bin> <enc_frames> <mel_frames> <valid_frames> <out_ts.bin> <out_bnd.bin>\n  CohereBench dump-mel <audio> <out.bin>\n  CohereBench test-q8-kernel [--metallib <path>]\n", stderr)
+    fputs("Usage:\n  CohereBench convert <snapshot> <out>\n  CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>] [--idle-s <s>] [--refresh-ms <n>]\n  CohereBench live <model> <manifest.jsonl> [--mode verbatim|clean] [--out-dir <dir>] [--limit <N>] [--metallib <path>] [--speech-rms <threshold>] [--preferred <codes>] [--chunk-ms <n>] [--evidence] [--veto-step-ctc-window <T|off>] [--veto-word-ctc <T>] [--silero-probs <jsonl> --veto-silero <T>] [--silero-pause <on|off>] [--silero-model <path>] [--pause-pre-roll-ms <n>] [--pause-off-frames <n>] [--pause-on-frames <n>] [--variant <name> <setting flags>]...\n  CohereBench --live <manifest.jsonl> [--model <model>] [--mode verbatim|clean] [--out-dir <dir>] [--limit <N>] [--metallib <path>] [--speech-rms <threshold>] [--preferred <codes>] [--chunk-ms <n>] [--evidence] [--veto-step-ctc-window <T|off>] [--veto-word-ctc <T>] [--silero-probs <jsonl> --veto-silero <T>] [--silero-pause <on|off>] [--silero-model <path>] [--pause-pre-roll-ms <n>] [--pause-off-frames <n>] [--pause-on-frames <n>] [--variant <name> <setting flags>]...\n  CohereBench word-times <model> <manifest.jsonl> [--out <out.jsonl>] [--mode verbatim|clean] [--metallib <path>]\n  CohereBench encode-tokens <model-or-snapshot> <input.jsonl>\n  CohereBench eval-heads <model> <timing_hidden.bin> <boundary_hidden.bin> <features.bin> <enc_frames> <mel_frames> <valid_frames> <out_ts.bin> <out_bnd.bin>\n  CohereBench dump-mel <audio> <out.bin>\n  CohereBench test-q8-kernel [--metallib <path>]\n", stderr)
     exit(2)
 }
 
@@ -1655,12 +1670,14 @@ do {
         try runConvert(snapshotPath: args[1], outputPath: args[2])
     case "eval":
         guard args.count >= 4 else {
-            fputs("Usage: CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>]\n", stderr)
+            fputs("Usage: CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>] [--idle-s <s>] [--refresh-ms <n>]\n", stderr)
             exit(2)
         }
         var mode = "verbatim"
         var metallibPath: String?
         var limit: Int?
+        var idleSeconds = 0.0
+        var refreshMs: Int?
         var argIndex = 4
         while argIndex + 1 < args.count {
             switch args[argIndex] {
@@ -1674,6 +1691,18 @@ do {
                     exit(2)
                 }
                 limit = n
+            case "--idle-s":
+                guard let s = Double(args[argIndex + 1]), s >= 0 else {
+                    fputs("Invalid --idle-s value\n", stderr)
+                    exit(2)
+                }
+                idleSeconds = s
+            case "--refresh-ms":
+                guard let n = Int(args[argIndex + 1]), n > 0 else {
+                    fputs("Invalid --refresh-ms value\n", stderr)
+                    exit(2)
+                }
+                refreshMs = n
             default:
                 fputs("Unknown option: \(args[argIndex])\n", stderr)
                 exit(2)
@@ -1686,7 +1715,9 @@ do {
             outPath: args[3],
             defaultMode: mode,
             metallibPath: metallibPath,
-            limit: limit
+            limit: limit,
+            idleSeconds: idleSeconds,
+            refreshMs: refreshMs
         )
     case "word-times", "--word-times":
         var modelPath: String?
