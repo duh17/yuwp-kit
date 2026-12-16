@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Adds the `asr-stream` HTTP wire JSON Schema and fixtures (`Fixtures/wire/asr-stream/`,
   including UTF-16 `pause_pass` offsets), `ASRStreamWire` and `DictationTransport` in
