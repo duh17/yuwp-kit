@@ -55,6 +55,9 @@ public protocol DictationTransport: AnyObject, Sendable {
     /// Sends raw PCM audio (signed 16-bit little-endian, 16 kHz, mono).
     func sendAudio(_ pcm16: Data) async throws
     /// Closes the session and returns the final transcript.
+    ///
+    /// Implementations must finish `updates` when stopping so listeners can drain
+    /// any trailing events (such as a stop-time pause-pass revision) before returning.
     func stop() async throws -> DictationTransportFinal
     /// Cancels the session without running a final pass (best-effort discard).
     func cancel()

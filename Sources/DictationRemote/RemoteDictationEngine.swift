@@ -194,6 +194,7 @@ public final class RemoteDictationSession: DictationEngineSession {
     private var started = false
     private var recording = false
     private var readinessResolved = false
+    private var updatesStreamEnded = false
     private var captureStopped = false
     private var stoppingTransport = false
     private var stopped = false
@@ -474,13 +475,30 @@ public final class RemoteDictationSession: DictationEngineSession {
         guard !cancelled, !Task.isCancelled, terminalError == nil, backendLost == nil, let transport else {
             return .lost
         }
+        if updatesStreamEnded {
+            loseBackend(RemoteDictationError.transportClosed)
+            return .lost
+        }
 
         stoppingTransport = true
         do {
             let final = try await transport.stop()
-            // Give updatesListenTask a turn on MainActor to drain any trailing buffered events
-            // (such as a final pause-pass revision yielded just before updates finished).
-            await Task.yield()
+            // Drain every trailing event buffered on `updates` (such as a stop-time
+            // pause-pass revision or late live update needed for empty-final preservation)
+            // before emitting the final transcript and closing `events`.
+            if let listenTask = updatesListenTask {
+                await withTaskCancellationHandler {
+                    await listenTask.value
+                } onCancel: {
+                    listenTask.cancel()
+                }
+                if updatesListenTask == listenTask {
+                    updatesListenTask = nil
+                }
+            }
+            guard !cancelled, !Task.isCancelled, terminalError == nil, backendLost == nil else {
+                return .lost
+            }
             return .finished(final)
         } catch {
             if cancelled || Task.isCancelled {
@@ -646,6 +664,7 @@ public final class RemoteDictationSession: DictationEngineSession {
                 }
 
                 self.transport = created
+                self.updatesStreamEnded = false
                 self.startUpdatesListener(for: created)
 
                 guard let infoBox = try await RemoteClockWait.waitUntil(readyDeadline, on: clock, {
@@ -658,6 +677,11 @@ public final class RemoteDictationSession: DictationEngineSession {
                 guard !Task.isCancelled, !self.cancelled,
                       self.terminalError == nil, self.backendLost == nil else {
                     self.cancelTransportOnce()
+                    return
+                }
+
+                if self.updatesStreamEnded {
+                    self.loseBackend(RemoteDictationError.transportClosed)
                     return
                 }
 
@@ -785,9 +809,13 @@ public final class RemoteDictationSession: DictationEngineSession {
                 return
             }
 
+            self.updatesStreamEnded = true
+
             // Before readiness resolves, readinessTask owns any transport startup error
             // (transports like ASRStreamHTTPTransport close `updates` before throwing from start()).
-            // During normal stop, transport.stop() closes `updates` before returning its final.
+            // If start() succeeds after `updates` already closed, readinessTask observes
+            // `updatesStreamEnded` and reports `.transportClosed`.
+            // During normal stop, transport.stop() finishes `updates` before returning its final.
             guard self.readinessResolved, !self.stoppingTransport, !self.stopped else {
                 return
             }

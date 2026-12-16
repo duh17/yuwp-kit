@@ -107,6 +107,10 @@ private final class FakeDictationTransport: DictationTransport, @unchecked Senda
         lock.withLock { _cancelCalls }
     }
 
+    func setOnStart(_ handler: (@Sendable ([String], String?) async throws -> DictationEngineInfo?)?) {
+        lock.withLock { _onStart = handler }
+    }
+
     func setOnSendAudio(_ handler: (@Sendable (Data) async throws -> Void)?) {
         lock.withLock { _onSendAudio = handler }
     }
@@ -1703,6 +1707,119 @@ struct RemoteDictationEngineTests {
             await factoryGate.release()
             #expect(await waitForCondition { lateTransport.cancelCalls == 1 })
             #expect(lateTransport.startCalls.isEmpty)
+        }
+    }
+
+    @Test("Stop awaits updatesListenTask to drain all trailing pausePass and live updates before final")
+    func stopDrainsAllTrailingUpdatesBeforeEmittingFinal() async throws {
+        let rev1 = DictationRevision(
+            liveText: "alpha",
+            revisedText: "Alpha",
+            startUTF16: 0,
+            settledPrefixUTF16: 5,
+            durationMs: 12
+        )
+        let rev2 = DictationRevision(
+            liveText: "beta",
+            revisedText: "Beta",
+            startUTF16: 6,
+            settledPrefixUTF16: 10,
+            durationMs: 15
+        )
+        let transport = FakeDictationTransport()
+        transport.setOnStop {
+            // Yield multiple trailing updates right before FakeDictationTransport.stop()'s
+            // defer finishes `updates`, then return an empty final so the late live update
+            // must be drained before emitTransportFinal runs.
+            transport.yield(.pausePass(rev1))
+            transport.yield(.replaceFinalTranscript("Alpha Beta", snap: false, committedText: "Alpha", activeText: "Beta"))
+            transport.yield(.pausePass(rev2))
+            return DictationTransportFinal(text: "")
+        }
+
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-stop-drain-updates"),
+            audio: { source },
+            transport: { transport }
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US")),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+
+        _ = try await session.start()
+        #expect(await waitForCondition { transport.sentAudio.count == 1 })
+
+        await session.stop()
+        await collector.waitUntilFinished()
+
+        #expect(collector.error == nil)
+        #expect(session.finalPassReport == DictationFinalPassReport(result: .finished, fallback: .liveText))
+        #expect(collector.events.count == 4)
+        if case .pausePass(let r) = collector.events[0] {
+            #expect(r == rev1)
+        } else { Issue.record("Expected first trailing pausePass at index 0") }
+        if case .replaceFinalTranscript(let text, let snap, _, _) = collector.events[1] {
+            #expect(text == "Alpha Beta" && !snap)
+        } else { Issue.record("Expected late live update at index 1") }
+        if case .pausePass(let r) = collector.events[2] {
+            #expect(r == rev2)
+        } else { Issue.record("Expected second trailing pausePass at index 2") }
+        if case .replaceFinalTranscript(let text, let snap, let committed, let active) = collector.events[3] {
+            #expect(text == "Alpha Beta" && snap && committed == "Alpha Beta" && active == "")
+        } else { Issue.record("Expected preserved live text final at index 3") }
+    }
+
+    @Test("Updates stream closing before readiness resolves still triggers engineLost and fallback")
+    func preReadyUpdatesEOFStillTriggersEngineLostAndFallback() async throws {
+        let transport = FakeDictationTransport()
+        transport.setOnStart { _, _ in
+            // Close updates while start() is still running (before readinessResolved = true)
+            // and let updatesListenTask observe EOF before start() returns successfully.
+            transport.finishUpdates()
+            try await Task.sleep(for: .milliseconds(25))
+            return DictationEngineInfo(backend: "yuwp-asr", model: "qwen3-asr-0.6b")
+        }
+
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 1_600)
+        let fallback = FakeOfflineFallback { _, _ in "pre-ready eof fallback" }
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-pre-ready-eof"),
+            audio: { source },
+            transport: { transport },
+            fallback: fallback
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US")),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+
+        _ = try await session.start()
+        #expect(await waitForCondition {
+            collector.events.contains {
+                if case .engineLost(let err) = $0 {
+                    return err as? RemoteDictationError == .transportClosed
+                }
+                return false
+            }
+        })
+
+        await session.stop()
+        await collector.waitUntilFinished()
+
+        #expect(collector.error == nil)
+        #expect(transport.stopCalls == 0)
+        #expect(fallback.calls.count == 1)
+        #expect(session.finalPassReport == DictationFinalPassReport(result: .failed, fallback: .appleOffline))
+        if case .replaceFinalTranscript(let text, let snap, _, _)? = collector.events.last {
+            #expect(text == "pre-ready eof fallback" && snap)
+        } else {
+            Issue.record("Expected fallback transcript after pre-ready updates EOF")
         }
     }
 
