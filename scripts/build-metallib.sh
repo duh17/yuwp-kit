@@ -1,82 +1,68 @@
 #!/usr/bin/env bash
-# Compiles CohereKit/Sources/CohereKit/*.metal with Metal language 4.0 into a
-# separate Cohere.metallib so each host's default.metallib stays compatible with
+# Compiles Sources/CohereKit/*.metal with Metal language 4.0 into one Cohere metallib per
+# platform. SwiftPM cannot pass -std=metal4.0, so the results are committed as package
+# resources, and a separate library keeps each host's default.metallib compatible with
 # pre-Metal-4 devices (e.g. A13 running SSHTerminalMetal.metal).
+#
+# Usage: scripts/build-metallib.sh --all [<out-dir>]
+#   Writes Cohere-iphoneos.metallib, Cohere-iphonesimulator.metallib,
+#   Cohere-macosx.metallib and metallib.stamp into <out-dir>
+#   (default Sources/CohereKit/Resources/Metal). Run it whenever a .metal file changes;
+#   scripts/gate.sh rebuilds into a temp dir and byte-compares with the committed files.
+#   Mac Catalyst never loads Cohere, so there is no Catalyst file.
 set -euo pipefail
 
+if [ "${1:-}" != "--all" ] || [ "$#" -gt 2 ]; then
+  echo "usage: $0 --all [<out-dir>]" >&2
+  exit 2
+fi
+
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../Sources/CohereKit" && pwd)"
-OUT_PATH="${1:-$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Cohere.metallib}"
-# Outside Xcode (no DERIVED_FILE_DIR), intermediates go in the package's SwiftPM build dir.
-WORK_DIR="${DERIVED_FILE_DIR:-$SRC_DIR/../../.build}/cohere-metal"
-
-mkdir -p "$WORK_DIR" "$(dirname "$OUT_PATH")"
-
-IOS_DEPLOY="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
-MACOS_DEPLOY="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
-
-case "${PLATFORM_NAME:-macosx}" in
-  iphoneos)
-    METAL_SDK="iphoneos"
-    METAL_TARGET="air64-apple-ios${IOS_DEPLOY}"
-    ;;
-  iphonesimulator)
-    METAL_SDK="iphonesimulator"
-    METAL_TARGET="air64-apple-ios${IOS_DEPLOY}-simulator"
-    ;;
-  macosx)
-    METAL_SDK="macosx"
-    if [ "${IS_MACCATALYST:-NO}" = "YES" ]; then
-      METAL_TARGET="air64-apple-ios${IOS_DEPLOY}-macabi"
-    else
-      METAL_TARGET="air64-apple-macos${MACOS_DEPLOY}"
-    fi
-    ;;
-  *)
-    METAL_SDK="macosx"
-    METAL_TARGET="air64-apple-macos${MACOS_DEPLOY}"
-    ;;
-esac
+OUT_DIR="${2:-$SRC_DIR/Resources/Metal}"
+DEPLOY="26.0"
 
 METAL_FILES=()
 for f in "$SRC_DIR"/*.metal; do
   [ -f "$f" ] && METAL_FILES+=("$f")
 done
-
 if [ "${#METAL_FILES[@]}" -eq 0 ]; then
   echo "error: no .metal files found in $SRC_DIR" >&2
   exit 1
 fi
 
-TARGET_STAMP="$WORK_DIR/target.stamp"
-TARGET_KEY="${METAL_SDK}:${METAL_TARGET}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cohere-metal.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+mkdir -p "$OUT_DIR"
 
-needs_build=0
-if [ ! -f "$OUT_PATH" ] || [ ! -f "$TARGET_STAMP" ] || [ "$(cat "$TARGET_STAMP")" != "$TARGET_KEY" ]; then
-  needs_build=1
-elif [ "$0" -nt "$OUT_PATH" ]; then
-  needs_build=1
-else
+# <file suffix> <sdk> <target>
+PLATFORMS=(
+  "iphoneos iphoneos air64-apple-ios${DEPLOY}"
+  "iphonesimulator iphonesimulator air64-apple-ios${DEPLOY}-simulator"
+  "macosx macosx air64-apple-macos${DEPLOY}"
+)
+
+STAMP="$WORK_DIR/metallib.stamp"
+{
+  echo "flags: -std=metal4.0 -O2"
+  echo "toolchain: $(xcrun -sdk macosx metal --version 2>&1 | head -n 1)"
   for f in "${METAL_FILES[@]}"; do
-    if [ "$f" -nt "$OUT_PATH" ]; then
-      needs_build=1
-      break
-    fi
+    echo "source: $(shasum -a 256 "$f" | cut -d ' ' -f 1)  $(basename "$f")"
   done
-fi
+} > "$STAMP"
 
-if [ "$needs_build" -eq 0 ]; then
-  echo "note: Cohere.metallib up to date ($METAL_SDK, $METAL_TARGET -> $OUT_PATH)"
-  exit 0
-fi
-
-AIR_FILES=()
-for f in "${METAL_FILES[@]}"; do
-  base="$(basename "$f" .metal)"
-  air="$WORK_DIR/${base}.air"
-  xcrun -sdk "$METAL_SDK" metal -std=metal4.0 -target "$METAL_TARGET" -O2 -c "$f" -o "$air"
-  AIR_FILES+=("$air")
+for entry in "${PLATFORMS[@]}"; do
+  read -r name sdk target <<< "$entry"
+  air_files=()
+  for f in "${METAL_FILES[@]}"; do
+    air="$WORK_DIR/$name-$(basename "$f" .metal).air"
+    xcrun -sdk "$sdk" metal -std=metal4.0 -target "$target" -O2 -c "$f" -o "$air"
+    air_files+=("$air")
+  done
+  out="$OUT_DIR/Cohere-$name.metallib"
+  xcrun -sdk "$sdk" metallib "${air_files[@]}" -o "$out"
+  echo "target: $target  $(shasum -a 256 "$out" | cut -d ' ' -f 1)  $(basename "$out")" >> "$STAMP"
+  echo "note: built $(basename "$out") ($sdk, $target)"
 done
 
-xcrun -sdk "$METAL_SDK" metallib "${AIR_FILES[@]}" -o "$OUT_PATH"
-printf '%s' "$TARGET_KEY" > "$TARGET_STAMP"
-echo "note: Built Cohere.metallib ($METAL_SDK, $METAL_TARGET) -> $OUT_PATH"
+cp "$STAMP" "$OUT_DIR/metallib.stamp"
+echo "note: wrote $OUT_DIR/metallib.stamp"
