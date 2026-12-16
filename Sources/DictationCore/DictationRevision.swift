@@ -37,4 +37,20 @@ public struct DictationRevision: Sendable, Equatable, Codable {
         self.startUTF16 = text[..<startIndex].utf16.count
         self.settledPrefixUTF16 = text[..<settledIndex].utf16.count
     }
+
+    /// Creates a revision whose offsets are already in UTF-16 code units
+    /// (for example, decoded from the `asr-stream` wire).
+    public init(
+        liveText: String,
+        revisedText: String,
+        startUTF16: Int,
+        settledPrefixUTF16: Int,
+        durationMs: Double = 0
+    ) {
+        self.liveText = liveText
+        self.revisedText = revisedText
+        self.startUTF16 = max(0, startUTF16)
+        self.settledPrefixUTF16 = max(0, settledPrefixUTF16)
+        self.durationMs = durationMs
+    }
 }
