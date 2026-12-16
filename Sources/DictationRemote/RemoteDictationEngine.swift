@@ -627,9 +627,14 @@ public final class RemoteDictationSession: DictationEngineSession {
 
         readinessTask = Task { @MainActor [weak self] in
             do {
-                guard let created = try await RemoteClockWait.waitUntil(readyDeadline, on: clock, {
-                    try await transportFactory()
-                }) else {
+                guard let created = try await RemoteClockWait.waitUntil(
+                    readyDeadline,
+                    on: clock,
+                    onDiscard: { $0.cancel() },
+                    {
+                        try await transportFactory()
+                    }
+                ) else {
                     self?.loseBackend(RemoteDictationError.readyTimedOut)
                     return
                 }
@@ -1098,10 +1103,11 @@ final class RemoteKeptPCM: @unchecked Sendable {
 
 /// Bounded wait using an injected `DictationClock` so timeouts are deterministic under
 /// `ManualDictationClock` and wall-timed under `SystemDictationClock`.
-private enum RemoteClockWait {
+enum RemoteClockWait {
     nonisolated static func waitUntil<T: Sendable>(
         _ deadline: ContinuousClock.Instant,
         on clock: any DictationClock,
+        onDiscard: (@Sendable (T) -> Void)? = nil,
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T? {
         try Task.checkCancellation()
@@ -1109,7 +1115,7 @@ private enum RemoteClockWait {
             return nil
         }
 
-        let race = ClockDeadlineRace<T>()
+        let race = ClockDeadlineRace<T>(onDiscard: onDiscard)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let work = Task.detached {
@@ -1135,39 +1141,44 @@ private enum RemoteClockWait {
     }
 }
 
-private final class ClockDeadlineRace<T: Sendable>: @unchecked Sendable {
+final class ClockDeadlineRace<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T?, Error>?
     private var operation: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var result: Result<T?, Error>?
+    private var operationCancelled = false
     private var cancelled = false
+    private var onDiscard: (@Sendable (T) -> Void)?
+
+    init(onDiscard: (@Sendable (T) -> Void)? = nil) {
+        self.onDiscard = onDiscard
+    }
 
     func arm(
         _ continuation: CheckedContinuation<T?, Error>,
         operation: Task<Void, Never>,
         timer: Task<Void, Never>
     ) {
-        let (early, shouldCancel): (Result<T?, Error>?, Bool) = {
+        let (early, shouldCancelOperation): (Result<T?, Error>?, Bool) = {
             lock.lock()
             defer { lock.unlock() }
-            self.operation = operation
-            self.timer = timer
             if let existing = self.result {
-                return (existing, self.cancelled)
+                return (existing, self.operationCancelled || self.cancelled)
             }
             if self.cancelled {
                 let failure: Result<T?, Error> = .failure(CancellationError())
                 self.result = failure
                 return (failure, true)
             }
+            self.operation = operation
+            self.timer = timer
             self.continuation = continuation
             return (nil, false)
         }()
 
-        if shouldCancel {
+        if shouldCancelOperation {
             operation.cancel()
-            timer.cancel()
         }
         if let early {
             timer.cancel()
@@ -1175,18 +1186,36 @@ private final class ClockDeadlineRace<T: Sendable>: @unchecked Sendable {
         }
     }
 
-    func finish(_ outcome: Result<T?, Error>) {
-        let (cont, timerTask): (CheckedContinuation<T?, Error>?, Task<Void, Never>?) = {
+    func finish(_ outcome: Result<T, Error>) {
+        let (cont, timerTask, discarded): (
+            CheckedContinuation<T?, Error>?,
+            Task<Void, Never>?,
+            (T, @Sendable (T) -> Void)?
+        ) = {
             lock.lock()
             defer { lock.unlock() }
-            guard self.result == nil else { return (nil, nil) }
-            self.result = outcome
+            if self.result != nil {
+                let discard = self.onDiscard
+                self.onDiscard = nil
+                if case .success(let value) = outcome, let discard {
+                    return (nil, nil, (value, discard))
+                }
+                return (nil, nil, nil)
+            }
+            self.result = outcome.map(Optional.some)
+            self.onDiscard = nil
             let c = self.continuation
             self.continuation = nil
-            return (c, self.timer)
+            let t = self.timer
+            self.timer = nil
+            self.operation = nil
+            return (c, t, nil)
         }()
         timerTask?.cancel()
-        cont?.resume(with: outcome)
+        if let (value, discard) = discarded {
+            discard(value)
+        }
+        cont?.resume(with: outcome.map(Optional.some))
     }
 
     func expire() {
@@ -1194,10 +1223,14 @@ private final class ClockDeadlineRace<T: Sendable>: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             guard self.result == nil else { return (nil, nil) }
+            self.operationCancelled = true
             self.result = .success(nil)
             let c = self.continuation
             self.continuation = nil
-            return (c, self.operation)
+            let op = self.operation
+            self.operation = nil
+            self.timer = nil
+            return (c, op)
         }()
         opTask?.cancel()
         cont?.resume(with: .success(nil))
@@ -1212,8 +1245,11 @@ private final class ClockDeadlineRace<T: Sendable>: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             self.cancelled = true
+            self.operationCancelled = true
             let op = self.operation
             let t = self.timer
+            self.operation = nil
+            self.timer = nil
             guard self.result == nil else { return (nil, op, t) }
             self.result = .failure(CancellationError())
             let c = self.continuation

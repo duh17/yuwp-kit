@@ -1547,6 +1547,165 @@ struct RemoteDictationEngineTests {
         #expect(flushedSamples > 4, "must drain past the first 4-frame tail buffer instead of aborting")
     }
 
+    @Test("ClockDeadlineRace cancels operation and invokes onDiscard when expire() runs before arm()")
+    func clockDeadlineRaceEarlyExpireCancelsOperation() async throws {
+        let discardLock = NSLock()
+        nonisolated(unsafe) var discardedValues: [Int] = []
+        let race = ClockDeadlineRace<Int>(onDiscard: { value in
+            discardLock.withLock { discardedValues.append(value) }
+        })
+
+        // Simulate the timer firing before arm() stores operation/timer.
+        race.expire()
+
+        let opCancelledGate = TestAsyncGate()
+        let timerCancelledGate = TestAsyncGate()
+        let operation = Task.detached {
+            await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+            } onCancel: {
+                Task { await opCancelledGate.release() }
+            }
+        }
+        let timer = Task.detached {
+            await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+            } onCancel: {
+                Task { await timerCancelledGate.release() }
+            }
+        }
+
+        let outcome: Int? = try await withCheckedThrowingContinuation { continuation in
+            race.arm(continuation, operation: operation, timer: timer)
+        }
+        #expect(outcome == nil)
+
+        // Both operation and timer must have been cancelled by arm().
+        try await opCancelledGate.wait()
+        try await timerCancelledGate.wait()
+        await operation.value
+        await timer.value
+
+        // A late result arriving after expiration must invoke onDiscard.
+        race.finish(.success(42))
+        let discarded = discardLock.withLock { discardedValues }
+        #expect(discarded == [42])
+    }
+
+    @Test("Late transport returned after ready timeout or cancel is cancelled instead of leaked")
+    func lateTransportReturnedAfterReadyTimeoutOrCancelIsCancelled() async throws {
+        /// Gate that ignores task cancellation, mimicking a transport factory that finishes
+        /// creating a transport just after timeout or session cancellation.
+        actor UncancellableGate {
+            private var open = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func wait() async {
+                if open { return }
+                await withCheckedContinuation { continuation in
+                    if open {
+                        continuation.resume()
+                    } else {
+                        waiters.append(continuation)
+                    }
+                }
+            }
+
+            func release() {
+                open = true
+                let pending = waiters
+                waiters.removeAll(keepingCapacity: false)
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+        }
+
+        // Case 1: Ready timeout wins while transportFactory is still completing.
+        do {
+            let factoryGate = UncancellableGate()
+            let lateTransport = FakeDictationTransport()
+            let factoryEntered = NSLock()
+            nonisolated(unsafe) var entered = false
+            let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+            let clock = ManualDictationClock()
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-late-timeout"),
+                audio: { source },
+                transport: {
+                    factoryEntered.withLock { entered = true }
+                    await factoryGate.wait()
+                    return lateTransport
+                },
+                readyTimeout: .seconds(5)
+            )
+            let session = try engine.makeSession(
+                DictationTakeRequest(locale: Locale(identifier: "en-US")),
+                preparation: DictationPreparation(),
+                clock: clock
+            )
+            let collector = EventCollector(session.events)
+
+            _ = try await session.start()
+            #expect(await waitForCondition { factoryEntered.withLock { entered } })
+
+            clock.advance(by: .seconds(5))
+            #expect(await waitForCondition {
+                collector.events.contains {
+                    if case .engineLost(let err) = $0 {
+                        return err as? RemoteDictationError == .readyTimedOut
+                    }
+                    return false
+                }
+            })
+
+            await factoryGate.release()
+            #expect(await waitForCondition { lateTransport.cancelCalls == 1 })
+            #expect(lateTransport.startCalls.isEmpty)
+
+            await session.stop()
+            await collector.waitUntilFinished()
+        }
+
+        // Case 2: Session cancel() wins while transportFactory is still completing.
+        do {
+            let factoryGate = UncancellableGate()
+            let lateTransport = FakeDictationTransport()
+            let factoryEntered = NSLock()
+            nonisolated(unsafe) var entered = false
+            let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-late-cancel"),
+                audio: { source },
+                transport: {
+                    factoryEntered.withLock { entered = true }
+                    await factoryGate.wait()
+                    return lateTransport
+                }
+            )
+            let session = try engine.makeSession(
+                DictationTakeRequest(locale: Locale(identifier: "en-US")),
+                preparation: DictationPreparation(),
+                clock: ManualDictationClock()
+            )
+            let collector = EventCollector(session.events)
+
+            _ = try await session.start()
+            #expect(await waitForCondition { factoryEntered.withLock { entered } })
+
+            await session.cancel()
+            await collector.waitUntilFinished()
+
+            await factoryGate.release()
+            #expect(await waitForCondition { lateTransport.cancelCalls == 1 })
+            #expect(lateTransport.startCalls.isEmpty)
+        }
+    }
+
     // MARK: - DictationFileSource & Format Conversion
 
     @Test("DictationFileSource at 48 kHz resamples to 16 kHz mono s16le PCM and populates keptAudio")
