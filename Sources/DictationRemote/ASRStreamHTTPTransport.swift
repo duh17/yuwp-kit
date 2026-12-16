@@ -49,6 +49,9 @@ public enum ASRStreamTransportError: Error, Sendable, Equatable, DictationCodedE
 /// - `POST /v1/audio/transcriptions/stream/:id` with raw s16le 16 kHz mono PCM chunks
 /// - `DELETE /v1/audio/transcriptions/stream/:id` to stop and retrieve the final transcript,
 ///   or `DELETE /v1/audio/transcriptions/stream/:id?discard=true` on `cancel()`.
+///
+/// Audio sends run one at a time in call order; `stop()` waits for every send queued before
+/// it sends the finalize `DELETE` and reads the collected words.
 public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendable {
     public let updates: AsyncStream<DictationEvent>
 
@@ -56,7 +59,7 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         case idle
         case starting
         case active(sessionID: String)
-        case stopping
+        case stopping(sessionID: String)
         case stopped
         case cancelled
     }
@@ -64,34 +67,31 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
     private struct State {
         var phase: Phase = .idle
         var accumulatedWords: [DictationWord] = []
+        var audioLost = false
+        var sendTail: Task<Void, Error>?
+        var inFlightRequests: [UUID: Task<Data, Error>] = [:]
     }
 
     private let baseStreamURL: URL
     private let model: String?
     private let session: URLSession
-    private let endpointingMs: Int?
-    private let defaultHints: Bool?
-    private let requestTimeout: TimeInterval
     private let updatesContinuation: AsyncStream<DictationEvent>.Continuation
     private let lock = NSLock()
     private var state = State()
+
+    private static let requestTimeout: TimeInterval = 30
+    private static let discardTimeout: TimeInterval = 10
 
     /// Creates an HTTP stream transport targeting `endpoint` (either a server base URL like
     /// `http://127.0.0.1:7936` or a URL already ending in `/v1/audio/transcriptions/stream`).
     public init(
         endpoint: URL,
         model: String?,
-        session: URLSession = .shared,
-        endpointingMs: Int? = nil,
-        defaultHints: Bool? = nil,
-        requestTimeout: TimeInterval = 30
+        session: URLSession = .shared
     ) {
         self.baseStreamURL = Self.resolveBaseStreamURL(from: endpoint)
         self.model = model
         self.session = session
-        self.endpointingMs = endpointingMs
-        self.defaultHints = defaultHints
-        self.requestTimeout = requestTimeout
         let (stream, continuation) = AsyncStream.makeStream(of: DictationEvent.self)
         self.updates = stream
         self.updatesContinuation = continuation
@@ -117,13 +117,13 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
             let createURL = try makeCreateURL(language: language)
             var request = URLRequest(url: createURL)
             request.httpMethod = "POST"
-            request.timeoutInterval = requestTimeout
+            request.timeoutInterval = Self.requestTimeout
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
             let createBody = makeCreateRequestBody(vocabulary: vocabulary)
             request.httpBody = try JSONEncoder().encode(createBody)
 
-            let data = try await performHTTP(request)
+            let data = try await performTrackedHTTP(request)
             let created: ASRStreamWire.CreateResponse
             do {
                 created = try JSONDecoder().decode(ASRStreamWire.CreateResponse.self, from: data)
@@ -147,18 +147,26 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
                 throw ASRStreamTransportError.sessionClosed
             }
 
+            guard let model = normalizedModel() else { return nil }
             return DictationEngineInfo(
                 backend: "asr-stream",
-                model: model ?? "",
+                model: model,
                 vocabularyApplied: created.contextApplied
             )
         } catch {
-            withLock { state in
+            let cancelled = withLock { state -> Bool in
+                if case .cancelled = state.phase {
+                    return true
+                }
                 if case .starting = state.phase {
                     state.phase = .stopped
                 }
+                return false
             }
             updatesContinuation.finish()
+            if cancelled {
+                throw ASRStreamTransportError.sessionClosed
+            }
             throw error
         }
     }
@@ -166,10 +174,37 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
     public func sendAudio(_ pcm16: Data) async throws {
         guard !pcm16.isEmpty else { return }
 
-        let sessionID = try withLock { state -> String in
+        let task = try withLock { state -> Task<Void, Error> in
+            let sessionID: String
             switch state.phase {
             case .active(let sid):
-                return sid
+                sessionID = sid
+            case .idle, .starting:
+                throw ASRStreamTransportError.notStarted
+            case .stopping, .stopped, .cancelled:
+                throw ASRStreamTransportError.sessionClosed
+            }
+            let previous = state.sendTail
+            let task = Task { [weak self] in
+                _ = await previous?.result
+                guard let self else {
+                    throw ASRStreamTransportError.sessionClosed
+                }
+                try await self.performSend(pcm16, sessionID: sessionID)
+            }
+            state.sendTail = task
+            return task
+        }
+
+        try await task.value
+    }
+
+    public func stop() async throws -> DictationTransportFinal {
+        let (sessionID, pendingSends) = try withLock { state -> (String, Task<Void, Error>?) in
+            switch state.phase {
+            case .active(let sid):
+                state.phase = .stopping(sessionID: sid)
+                return (sid, state.sendTail)
             case .idle, .starting:
                 throw ASRStreamTransportError.notStarted
             case .stopping, .stopped, .cancelled:
@@ -177,22 +212,105 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
             }
         }
 
+        defer {
+            withLock { state in
+                if case .stopping = state.phase {
+                    state.phase = .stopped
+                }
+            }
+            updatesContinuation.finish()
+        }
+
+        // Wait for every send queued before stop so the server has all the audio and
+        // their words are in accumulatedWords before the finalize DELETE.
+        _ = await pendingSends?.result
+
+        let (accumulatedWords, audioLost) = try withLock { state -> ([DictationWord], Bool) in
+            guard case .stopping(let activeID) = state.phase, activeID == sessionID else {
+                throw ASRStreamTransportError.sessionClosed
+            }
+            return (state.accumulatedWords, state.audioLost)
+        }
+
+        let stopURL = try makeSessionURL(sessionID: sessionID, discard: false)
+        var request = URLRequest(url: stopURL)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = Self.requestTimeout
+
+        let data = try await performTrackedHTTP(request)
+        let update: ASRStreamWire.Update
+        do {
+            update = try JSONDecoder().decode(ASRStreamWire.Update.self, from: data)
+        } catch {
+            throw ASRStreamTransportError.invalidResponse("failed to decode final update")
+        }
+
+        if let revision = update.pausePassRevision() {
+            updatesContinuation.yield(.pausePass(revision))
+        }
+
+        return DictationTransportFinal(
+            text: update.text,
+            committedText: update.committedText,
+            activeText: update.activeText,
+            words: accumulatedWords.isEmpty ? nil : accumulatedWords,
+            incomplete: audioLost,
+            batchModel: update.batchModel
+        )
+    }
+
+    public func cancel() {
+        let (sessionToDiscard, tasksToCancel) = withLock { state -> (String?, [Task<Data, Error>]) in
+            let tasks = Array(state.inFlightRequests.values)
+            state.inFlightRequests.removeAll()
+            switch state.phase {
+            case .idle, .starting:
+                state.phase = .cancelled
+                return (nil, tasks)
+            case .active(let sid), .stopping(let sid):
+                state.phase = .cancelled
+                return (sid, tasks)
+            case .stopped, .cancelled:
+                return (nil, tasks)
+            }
+        }
+        updatesContinuation.finish()
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
+        if let sessionToDiscard {
+            fireDiscard(sessionID: sessionToDiscard)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func performSend(_ pcm16: Data, sessionID: String) async throws {
+        let allowed = withLock { state in
+            Self.matchesLiveSession(state.phase, sessionID: sessionID)
+        }
+        guard allowed else {
+            throw ASRStreamTransportError.sessionClosed
+        }
+
         let feedURL = try makeSessionURL(sessionID: sessionID, discard: false)
         var request = URLRequest(url: feedURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = requestTimeout
+        request.timeoutInterval = Self.requestTimeout
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.httpBody = pcm16
 
         let data: Data
         do {
-            data = try await performHTTP(request)
+            data = try await performTrackedHTTP(request)
         } catch {
             let shouldReportLoss = withLock { state -> Bool in
-                if case .active(let activeID) = state.phase, activeID == sessionID {
-                    return true
+                guard Self.matchesLiveSession(state.phase, sessionID: sessionID) else {
+                    return false
                 }
-                return false
+                state.audioLost = true
+                return true
             }
             if shouldReportLoss {
                 updatesContinuation.yield(.engineLost(error))
@@ -206,10 +324,7 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         } catch {
             let decodeError = ASRStreamTransportError.invalidResponse("failed to decode feed update")
             let shouldReportLoss = withLock { state -> Bool in
-                if case .active(let activeID) = state.phase, activeID == sessionID {
-                    return true
-                }
-                return false
+                Self.matchesLiveSession(state.phase, sessionID: sessionID)
             }
             if shouldReportLoss {
                 updatesContinuation.yield(.engineLost(decodeError))
@@ -218,13 +333,16 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         }
 
         let stillActive = withLock { state -> Bool in
-            guard case .active(let activeID) = state.phase, activeID == sessionID else {
+            guard Self.matchesLiveSession(state.phase, sessionID: sessionID) else {
                 return false
             }
             if let words = update.words, !words.isEmpty {
                 state.accumulatedWords.append(contentsOf: words.map(\.dictationWord))
             }
-            return true
+            if case .active = state.phase {
+                return true
+            }
+            return false
         }
         guard stillActive else { return }
 
@@ -243,109 +361,30 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         }
     }
 
-    public func stop() async throws -> DictationTransportFinal {
-        let (sessionID, accumulatedWords) = try withLock { state -> (String, [DictationWord]) in
-            switch state.phase {
-            case .active(let sid):
-                state.phase = .stopping
-                let words = state.accumulatedWords
-                return (sid, words)
-            case .idle, .starting:
-                throw ASRStreamTransportError.notStarted
-            case .stopping, .stopped, .cancelled:
-                throw ASRStreamTransportError.sessionClosed
-            }
-        }
-
-        defer {
-            withLock { state in
-                if case .stopping = state.phase {
-                    state.phase = .stopped
-                }
-            }
-            updatesContinuation.finish()
-        }
-
-        let stopURL = try makeSessionURL(sessionID: sessionID, discard: false)
-        var request = URLRequest(url: stopURL)
-        request.httpMethod = "DELETE"
-        request.timeoutInterval = requestTimeout
-
-        let data = try await performHTTP(request)
-        let update: ASRStreamWire.Update
-        do {
-            update = try JSONDecoder().decode(ASRStreamWire.Update.self, from: data)
-        } catch {
-            throw ASRStreamTransportError.invalidResponse("failed to decode final update")
-        }
-
-        if let revision = update.pausePassRevision() {
-            updatesContinuation.yield(.pausePass(revision))
-        }
-
-        let finalWords: [DictationWord]?
-        if let responseWords = update.words {
-            finalWords = responseWords.map(\.dictationWord)
-        } else if !accumulatedWords.isEmpty {
-            finalWords = accumulatedWords
-        } else {
-            finalWords = nil
-        }
-
-        return DictationTransportFinal(
-            text: update.text,
-            committedText: update.committedText,
-            activeText: update.activeText,
-            words: finalWords,
-            incomplete: false,
-            batchModel: update.batchModel
-        )
-    }
-
-    public func cancel() {
-        let sessionToDiscard = withLock { state -> String? in
-            switch state.phase {
-            case .idle, .starting:
-                state.phase = .cancelled
-                return nil
-            case .active(let sid):
-                state.phase = .cancelled
-                return sid
-            case .stopping, .stopped, .cancelled:
-                return nil
-            }
-        }
-        updatesContinuation.finish()
-
-        if let sessionToDiscard {
-            fireDiscard(sessionID: sessionToDiscard)
-        }
-    }
-
-    // MARK: - Helpers
-
     private func withLock<T>(_ body: (inout State) throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body(&state)
     }
 
-    private func makeCreateRequestBody(vocabulary: [String]) -> ASRStreamWire.CreateRequest {
-        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedModel = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
+    private func normalizedModel() -> String? {
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
 
-        let contextualStrings = vocabulary.isEmpty ? nil : vocabulary
-        let streamConfig: ASRStreamWire.StreamConfig?
-        if contextualStrings != nil || endpointingMs != nil || defaultHints != nil {
-            streamConfig = ASRStreamWire.StreamConfig(
-                contextualStrings: contextualStrings,
-                endpointingMs: endpointingMs,
-                defaultHints: defaultHints
-            )
-        } else {
-            streamConfig = nil
+    private static func matchesLiveSession(_ phase: Phase, sessionID: String) -> Bool {
+        switch phase {
+        case .active(let activeID), .stopping(let activeID):
+            return activeID == sessionID
+        default:
+            return false
         }
-        return ASRStreamWire.CreateRequest(model: normalizedModel, streamConfig: streamConfig)
+    }
+
+    private func makeCreateRequestBody(vocabulary: [String]) -> ASRStreamWire.CreateRequest {
+        let contextualStrings = vocabulary.isEmpty ? nil : vocabulary
+        let streamConfig = contextualStrings.map { ASRStreamWire.StreamConfig(contextualStrings: $0) }
+        return ASRStreamWire.CreateRequest(model: normalizedModel(), streamConfig: streamConfig)
     }
 
     private func makeCreateURL(language: String?) throws -> URL {
@@ -380,6 +419,46 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         return discardURL
     }
 
+    private func performTrackedHTTP(_ request: URLRequest) async throws -> Data {
+        let id = UUID()
+        let task = Task { try await self.performHTTP(request) }
+        let allowed = withLock { state -> Bool in
+            if case .cancelled = state.phase {
+                return false
+            }
+            state.inFlightRequests[id] = task
+            return true
+        }
+        guard allowed else {
+            task.cancel()
+            throw ASRStreamTransportError.sessionClosed
+        }
+        defer {
+            _ = withLock { state in
+                state.inFlightRequests.removeValue(forKey: id)
+            }
+        }
+
+        return try await withTaskCancellationHandler {
+            do {
+                return try await task.value
+            } catch {
+                let cancelled = withLock { state -> Bool in
+                    if case .cancelled = state.phase {
+                        return true
+                    }
+                    return false
+                }
+                if cancelled {
+                    throw ASRStreamTransportError.sessionClosed
+                }
+                throw error
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     private func performHTTP(_ request: URLRequest) async throws -> Data {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -397,7 +476,7 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         guard let discardURL = try? makeSessionURL(sessionID: sessionID, discard: true) else { return }
         var request = URLRequest(url: discardURL)
         request.httpMethod = "DELETE"
-        request.timeoutInterval = min(requestTimeout, 10)
+        request.timeoutInterval = Self.discardTimeout
         let session = self.session
         Task.detached(priority: .utility) {
             _ = try? await session.data(for: request)

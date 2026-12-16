@@ -4,16 +4,27 @@ import Foundation
 import Testing
 
 /// Per-host `URLProtocol` stub so concurrent Swift Testing cases stay isolated.
+/// Handlers run off the loading thread so concurrent requests and cancellation can be tested.
 private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest, Data) throws -> (HTTPURLResponse, Data)
 
     private static let lock = NSLock()
     private nonisolated(unsafe) static var handlers: [String: Handler] = [:]
+    private nonisolated(unsafe) static var stopHandlers: [String: @Sendable (URLRequest) -> Void] = [:]
 
-    static func makeSession(handler: @escaping Handler) -> (URLSession, URL, () -> Void) {
+    private let stateLock = NSLock()
+    private var stopped = false
+
+    static func makeSession(
+        onStop: (@Sendable (URLRequest) -> Void)? = nil,
+        handler: @escaping Handler
+    ) -> (URLSession, URL, () -> Void) {
         let host = "asr-stub-\(UUID().uuidString.lowercased()).local"
         lock.lock()
         handlers[host] = handler
+        if let onStop {
+            stopHandlers[host] = onStop
+        }
         lock.unlock()
 
         let config = URLSessionConfiguration.ephemeral
@@ -24,6 +35,7 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
             session.invalidateAndCancel()
             lock.lock()
             handlers.removeValue(forKey: host)
+            stopHandlers.removeValue(forKey: host)
             lock.unlock()
         }
         return (session, baseURL, cleanup)
@@ -44,17 +56,42 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         }
 
         let body = Self.readBody(from: request)
-        do {
-            let (response, data) = try handler(request, body)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        let request = self.request
+        DispatchQueue.global().async { [weak self] in
+            do {
+                let (response, data) = try handler(request, body)
+                guard let self, !self.isStopped else { return }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                guard let self, !self.isStopped else { return }
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        let wasStopped: Bool = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            let previous = stopped
+            stopped = true
+            return previous
+        }()
+        guard !wasStopped else { return }
+        let host = request.url?.host ?? ""
+        Self.lock.lock()
+        let stopHandler = Self.stopHandlers[host]
+        Self.lock.unlock()
+        stopHandler?(request)
+    }
+
+    private var isStopped: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped
+    }
 
     private static func readBody(from request: URLRequest) -> Data {
         if let body = request.httpBody {
@@ -190,7 +227,7 @@ struct ASRStreamHTTPTransportTests {
                         activeText: "",
                         updateKind: .final,
                         isFinal: true,
-                        batchModel: "cohere-transcribe-2b"
+                        batchModel: "cohere-transcribe-2"
                     )
                 )
             }
@@ -238,7 +275,7 @@ struct ASRStreamHTTPTransportTests {
                 DictationWord(word: "linker", start: 1.1, end: 1.5),
             ],
             incomplete: false,
-            batchModel: "cohere-transcribe-2b"
+            batchModel: "cohere-transcribe-2"
         ))
 
         // Verify emitted events: partial, segment_commit, pause_pass.
@@ -350,7 +387,8 @@ struct ASRStreamHTTPTransportTests {
             return collected
         }
 
-        _ = try await transport.start(vocabulary: [], language: nil)
+        let info = try await transport.start(vocabulary: [], language: nil)
+        #expect(info == nil)
         try await transport.sendAudio(Data([0x00, 0x01]))
         transport.cancel()
         transport.cancel() // idempotent
@@ -437,8 +475,7 @@ struct ASRStreamHTTPTransportTests {
         let transport = ASRStreamHTTPTransport(
             endpoint: baseURL.appendingPathComponent("v1/audio/transcriptions/stream"),
             model: nil,
-            session: session,
-            endpointingMs: 9999
+            session: session
         )
 
         await #expect(
@@ -451,26 +488,76 @@ struct ASRStreamHTTPTransportTests {
         }
     }
 
-    @Test("Cancel while start is in flight discards the created session without leaking it")
-    func cancelDuringStartDiscardsCreatedSession() async throws {
+    @Test("Cancel cancels a pending create request and start fails promptly")
+    func cancelCancelsPendingCreate() async throws {
         let createEntered = AsyncStream.makeStream(of: Void.self)
+        let createStopped = AsyncStream.makeStream(of: Void.self)
         let releaseCreate = DispatchSemaphore(value: 0)
+
+        let (session, baseURL, cleanup) = StubURLProtocol.makeSession(onStop: { request in
+            guard request.url?.path == "/v1/audio/transcriptions/stream" else { return }
+            createStopped.continuation.yield(())
+            releaseCreate.signal()
+        }) { request, _ in
+            let url = request.url!
+            if request.httpMethod == "POST", url.path == "/v1/audio/transcriptions/stream" {
+                createEntered.continuation.yield(())
+                _ = releaseCreate.wait(timeout: .now() + 5)
+                throw URLError(.cancelled)
+            }
+            return try jsonResponse(url: url, status: 404, ASRStreamWire.ErrorResponse(message: "unexpected request"))
+        }
+        defer {
+            releaseCreate.signal()
+            cleanup()
+        }
+
+        let transport = ASRStreamHTTPTransport(endpoint: baseURL, model: nil, session: session)
+        let startTask = Task {
+            try await transport.start(vocabulary: [], language: nil)
+        }
+
+        var enteredIterator = createEntered.stream.makeAsyncIterator()
+        #expect(await enteredIterator.next() != nil)
+
+        transport.cancel()
+
+        var stoppedIterator = createStopped.stream.makeAsyncIterator()
+        #expect(await stoppedIterator.next() != nil)
+        await #expect(throws: ASRStreamTransportError.sessionClosed) {
+            _ = try await startTask.value
+        }
+    }
+
+    @Test("Cancel cancels an in-flight audio send and discards the session")
+    func cancelCancelsInFlightSend() async throws {
+        let feedEntered = AsyncStream.makeStream(of: Void.self)
+        let feedStopped = AsyncStream.makeStream(of: Void.self)
+        let releaseFeed = DispatchSemaphore(value: 0)
         let discardSignal = AsyncStream.makeStream(of: RecordedRequest.self)
 
-        let (session, baseURL, cleanup) = StubURLProtocol.makeSession { request, body in
+        let (session, baseURL, cleanup) = StubURLProtocol.makeSession(onStop: { request in
+            guard request.httpMethod == "POST",
+                  request.url?.path == "/v1/audio/transcriptions/stream/sess-feed"
+            else { return }
+            feedStopped.continuation.yield(())
+            releaseFeed.signal()
+        }) { request, body in
             let url = request.url!
             let method = request.httpMethod ?? "GET"
 
             if method == "POST", url.path == "/v1/audio/transcriptions/stream" {
-                createEntered.continuation.yield(())
-                createEntered.continuation.finish()
-                _ = releaseCreate.wait(timeout: .now() + 5)
                 return try jsonResponse(
                     url: url,
-                    ASRStreamWire.CreateResponse(sessionID: "sess-inflight", contextApplied: false, endpointingApplied: false)
+                    ASRStreamWire.CreateResponse(sessionID: "sess-feed", contextApplied: false, endpointingApplied: false)
                 )
             }
-            if method == "DELETE", url.path == "/v1/audio/transcriptions/stream/sess-inflight" {
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream/sess-feed" {
+                feedEntered.continuation.yield(())
+                _ = releaseFeed.wait(timeout: .now() + 5)
+                throw URLError(.cancelled)
+            }
+            if method == "DELETE", url.path == "/v1/audio/transcriptions/stream/sess-feed" {
                 discardSignal.continuation.yield(RecordedRequest(
                     method: method,
                     path: url.path,
@@ -480,34 +567,243 @@ struct ASRStreamHTTPTransportTests {
                 ))
                 return try jsonResponse(
                     url: url,
-                    ASRStreamWire.DiscardResponse(sessionID: "sess-inflight", discarded: true)
+                    ASRStreamWire.DiscardResponse(sessionID: "sess-feed", discarded: true)
                 )
             }
-            return try jsonResponse(url: url, status: 404, ASRStreamWire.ErrorResponse(message: "not found"))
+            return try jsonResponse(url: url, status: 404, ASRStreamWire.ErrorResponse(message: "unexpected request"))
+        }
+        defer {
+            releaseFeed.signal()
+            cleanup()
+        }
+
+        let transport = ASRStreamHTTPTransport(endpoint: baseURL, model: nil, session: session)
+        _ = try await transport.start(vocabulary: [], language: nil)
+
+        let sendTask = Task {
+            try await transport.sendAudio(Data([0x01, 0x02]))
+        }
+        var enteredIterator = feedEntered.stream.makeAsyncIterator()
+        #expect(await enteredIterator.next() != nil)
+
+        transport.cancel()
+
+        var stoppedIterator = feedStopped.stream.makeAsyncIterator()
+        #expect(await stoppedIterator.next() != nil)
+        await #expect(throws: ASRStreamTransportError.sessionClosed) {
+            try await sendTask.value
+        }
+
+        var discardIterator = discardSignal.stream.makeAsyncIterator()
+        let discardRequest = await discardIterator.next()
+        #expect(discardRequest?.method == "DELETE")
+        #expect(discardRequest?.query == "discard=true")
+    }
+
+    @Test("stop waits for an in-flight send and keeps its words")
+    func stopWithSendInFlightKeepsWords() async throws {
+        let feedEntered = AsyncStream.makeStream(of: Void.self)
+        let releaseFeed = DispatchSemaphore(value: 0)
+        let recorded = LockedRecorder<RecordedRequest>()
+
+        let (session, baseURL, cleanup) = StubURLProtocol.makeSession { request, body in
+            let url = request.url!
+            let method = request.httpMethod ?? "GET"
+            recorded.append(RecordedRequest(
+                method: method,
+                path: url.path,
+                query: url.query,
+                contentType: request.value(forHTTPHeaderField: "Content-Type"),
+                body: body
+            ))
+
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream" {
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.CreateResponse(sessionID: "sess-stop", contextApplied: false, endpointingApplied: false)
+                )
+            }
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream/sess-stop" {
+                feedEntered.continuation.yield(())
+                _ = releaseFeed.wait(timeout: .now() + 5)
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.Update(
+                        text: "tail words",
+                        committedText: "tail words",
+                        activeText: "",
+                        updateKind: .segmentCommit,
+                        isFinal: false,
+                        batchCorrected: true,
+                        words: [ASRStreamWire.Word(word: "tail", start: 2.0, end: 2.4)]
+                    )
+                )
+            }
+            if method == "DELETE", url.path == "/v1/audio/transcriptions/stream/sess-stop" {
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.Update(
+                        text: "tail words.",
+                        committedText: "tail words.",
+                        activeText: "",
+                        updateKind: .final,
+                        isFinal: true
+                    )
+                )
+            }
+            return try jsonResponse(url: url, status: 404, ASRStreamWire.ErrorResponse(message: "unexpected request"))
+        }
+        defer {
+            releaseFeed.signal()
+            cleanup()
+        }
+
+        let transport = ASRStreamHTTPTransport(endpoint: baseURL, model: nil, session: session)
+        _ = try await transport.start(vocabulary: [], language: nil)
+
+        let sendTask = Task {
+            try await transport.sendAudio(Data([0x01, 0x02]))
+        }
+        var enteredIterator = feedEntered.stream.makeAsyncIterator()
+        #expect(await enteredIterator.next() != nil)
+
+        let stopTask = Task {
+            try await transport.stop()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!recorded.snapshot().contains { $0.method == "DELETE" })
+
+        releaseFeed.signal()
+
+        let final = try await stopTask.value
+        try await sendTask.value
+
+        #expect(final.text == "tail words.")
+        #expect(final.words == [DictationWord(word: "tail", start: 2.0, end: 2.4)])
+        #expect(final.incomplete == false)
+        #expect(recorded.snapshot().map(\.method) == ["POST", "POST", "DELETE"])
+    }
+
+    @Test("Concurrent sendAudio calls reach the server in call order")
+    func concurrentSendsReachServerInOrder() async throws {
+        let firstEntered = AsyncStream.makeStream(of: Void.self)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let completedBodies = LockedRecorder<Data>()
+        let pcm1 = Data([0x01, 0x02])
+        let pcm2 = Data([0x03, 0x04])
+
+        let (session, baseURL, cleanup) = StubURLProtocol.makeSession { request, body in
+            let url = request.url!
+            let method = request.httpMethod ?? "GET"
+
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream" {
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.CreateResponse(sessionID: "sess-order", contextApplied: false, endpointingApplied: false)
+                )
+            }
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream/sess-order" {
+                if body == pcm1 {
+                    firstEntered.continuation.yield(())
+                    _ = releaseFirst.wait(timeout: .now() + 5)
+                }
+                completedBodies.append(body)
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.Update(
+                        text: "",
+                        committedText: "",
+                        activeText: "",
+                        updateKind: .partial,
+                        isFinal: false
+                    )
+                )
+            }
+            if method == "DELETE", url.path == "/v1/audio/transcriptions/stream/sess-order" {
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.Update(
+                        text: "",
+                        committedText: "",
+                        activeText: "",
+                        updateKind: .final,
+                        isFinal: true
+                    )
+                )
+            }
+            return try jsonResponse(url: url, status: 404, ASRStreamWire.ErrorResponse(message: "unexpected request"))
+        }
+        defer {
+            releaseFirst.signal()
+            cleanup()
+        }
+
+        let transport = ASRStreamHTTPTransport(endpoint: baseURL, model: nil, session: session)
+        _ = try await transport.start(vocabulary: [], language: nil)
+
+        let firstTask = Task {
+            try await transport.sendAudio(pcm1)
+        }
+        var enteredIterator = firstEntered.stream.makeAsyncIterator()
+        #expect(await enteredIterator.next() != nil)
+
+        let secondTask = Task {
+            try await transport.sendAudio(pcm2)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        releaseFirst.signal()
+
+        try await firstTask.value
+        try await secondTask.value
+        _ = try await transport.stop()
+
+        #expect(completedBodies.snapshot() == [pcm1, pcm2])
+    }
+
+    @Test("A send that 404s marks the final transcript incomplete")
+    func send404MarksFinalIncomplete() async throws {
+        let (session, baseURL, cleanup) = StubURLProtocol.makeSession { request, _ in
+            let url = request.url!
+            let method = request.httpMethod ?? "GET"
+
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream" {
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.CreateResponse(sessionID: "sess-gone", contextApplied: false, endpointingApplied: false)
+                )
+            }
+            if method == "POST", url.path == "/v1/audio/transcriptions/stream/sess-gone" {
+                return try jsonResponse(
+                    url: url,
+                    status: 404,
+                    ASRStreamWire.ErrorResponse(message: "session not found")
+                )
+            }
+            if method == "DELETE", url.path == "/v1/audio/transcriptions/stream/sess-gone" {
+                return try jsonResponse(
+                    url: url,
+                    ASRStreamWire.Update(
+                        text: "hello",
+                        committedText: "hello",
+                        activeText: "",
+                        updateKind: .final,
+                        isFinal: true
+                    )
+                )
+            }
+            return try jsonResponse(url: url, status: 404, ASRStreamWire.ErrorResponse(message: "unexpected request"))
         }
         defer { cleanup() }
 
         let transport = ASRStreamHTTPTransport(endpoint: baseURL, model: nil, session: session)
-        let startTask = Task {
-            try await transport.start(vocabulary: [], language: nil)
+        _ = try await transport.start(vocabulary: [], language: nil)
+
+        await #expect(throws: ASRStreamTransportError.httpError(statusCode: 404, message: "session not found")) {
+            try await transport.sendAudio(Data([0x01, 0x02]))
         }
-
-        // Wait until the POST create request has arrived at the stubbed server.
-        var enteredIterator = createEntered.stream.makeAsyncIterator()
-        let arrived = await enteredIterator.next() != nil
-        #expect(arrived)
-
-        transport.cancel()
-        releaseCreate.signal()
-
-        await #expect(throws: ASRStreamTransportError.sessionClosed) {
-            _ = try await startTask.value
-        }
-
-        var iterator = discardSignal.stream.makeAsyncIterator()
-        let discardRequest = await iterator.next()
-        #expect(discardRequest?.method == "DELETE")
-        #expect(discardRequest?.path == "/v1/audio/transcriptions/stream/sess-inflight")
-        #expect(discardRequest?.query == "discard=true")
+        let final = try await transport.stop()
+        #expect(final.text == "hello")
+        #expect(final.incomplete)
+        #expect(final.words == nil)
     }
 }
