@@ -3,8 +3,8 @@
 # before every tag. Hosted macOS runners have no Metal 4.
 #
 # Runs every step, prints one PASS/FAIL line per step, and exits non-zero if any failed.
-# Step logs go to .build/gate/. Steps 3 (asr-stream fixture round-trip) and 4 (trace replay)
-# arrive with the slices that add those fixtures and DictationTesting.
+# Step logs go to .build/gate/. Step 3 (asr-stream fixture round-trip) arrives with the
+# slice that adds those fixtures; step 4 replays text traces through DictationCore.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,12 +36,18 @@ swift_build_test() {
 }
 
 xcode_compile() {
-  local destination
-  for destination in "generic/platform=iOS" "generic/platform=iOS Simulator" "generic/platform=macOS,variant=Mac Catalyst"; do
-    echo "== $destination"
-    xcodebuild build -scheme CohereKit -destination "$destination" \
-      -derivedDataPath "$ROOT/.build/xcode" -quiet || return 1
+  local scheme destination
+  for scheme in CohereKit DictationCore DictationTesting; do
+    for destination in "generic/platform=iOS" "generic/platform=iOS Simulator" "generic/platform=macOS,variant=Mac Catalyst"; do
+      echo "== $scheme $destination"
+      xcodebuild build -scheme "$scheme" -destination "$destination" \
+        -derivedDataPath "$ROOT/.build/xcode" -quiet || return 1
+    done
   done
+}
+
+trace_replay() {
+  swift test --filter DictationTraceReplayTests
 }
 
 metallib_check() {
@@ -90,7 +96,8 @@ dependency_guard() {
 }
 
 step "1 swift build + swift test" 1-swift swift_build_test
-step "2 xcodebuild CohereKit (iOS, iOS Simulator, Mac Catalyst)" 2-xcodebuild xcode_compile
+step "2 xcodebuild CohereKit, DictationCore, DictationTesting (iOS, iOS Simulator, Mac Catalyst)" 2-xcodebuild xcode_compile
+step "4 trace replay" 4-trace trace_replay
 step "5 metallibs match a fresh --all build" 5-metallib metallib_check
 step "6 weights guard" 6-weights weights_guard
 step "7 no package dependencies" 7-dependencies dependency_guard

@@ -14,6 +14,8 @@ let package = Package(
     ],
     products: [
         .library(name: "CohereKit", targets: ["CohereKit"]),
+        .library(name: "DictationCore", targets: ["DictationCore"]),
+        .library(name: "DictationTesting", targets: ["DictationTesting"]),
         .executable(name: "dictation-replay", targets: ["dictation-replay"]),
     ],
     dependencies: [],
@@ -32,6 +34,13 @@ let package = Package(
                 .copy("Resources/Metal"),
             ]
         ),
+        // Shared dictation types: Foundation only, no dependencies.
+        .target(name: "DictationCore"),
+        // Trace rows, a manual clock and trace replay for deterministic tests.
+        .target(
+            name: "DictationTesting",
+            dependencies: ["DictationCore"]
+        ),
         .executableTarget(
             name: "dictation-replay",
             dependencies: ["CohereKit"]
@@ -39,6 +48,14 @@ let package = Package(
         .testTarget(
             name: "CohereKitTests",
             dependencies: ["CohereKit"]
+        ),
+        .testTarget(
+            name: "DictationCoreTests",
+            dependencies: ["DictationCore", "DictationTesting"]
+        ),
+        .testTarget(
+            name: "DictationTestingTests",
+            dependencies: ["DictationCore", "DictationTesting"]
         ),
     ]
 )

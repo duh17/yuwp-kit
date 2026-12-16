@@ -17,6 +17,8 @@ MLX.
 | Product | Kind | What it is |
 |---|---|---|
 | `CohereKit` | library | Cohere Transcribe 2 on Metal 4: front end, encoder and decoder, live session, final-pass planning, word timing, Silero VAD pause detection, and the model converter |
+| `DictationCore` | library | Shared dictation types (Foundation only): events, take state, correction phases, text rules, word diff and UTF-16 revision offsets |
+| `DictationTesting` | library | Codable trace rows, `ManualDictationClock` and deterministic trace replay through `DictationTake` |
 | `dictation-replay` | executable (macOS) | Replays audio through the live pipeline and writes step rows; also `convert`, `eval`, `word-times` and kernel checks. It is Oppi's former `CohereBench`, so its usage text still says `CohereBench` |
 
 Platforms: iOS 26 and macOS 14. Code that needs Metal 4 is marked `@available(iOS 26,
@@ -73,14 +75,15 @@ tag; hosted runners have no Metal 4. It prints one PASS or FAIL line per step an
 non-zero if any step failed:
 
 1. `swift build` and `swift test`, including the Metal 4 tests.
-2. `xcodebuild` compile of `CohereKit` for iOS, iOS Simulator and Mac Catalyst.
+2. `xcodebuild` compile of `CohereKit`, `DictationCore` and `DictationTesting` for iOS, iOS Simulator and Mac Catalyst.
+4. Trace replay through `DictationTake` at fixed instants.
 5. Rebuild the metallibs with `--all` into a temp dir and byte-compare with the committed
    files.
 6. Weights guard: no `*.safetensors`, `*.gguf`, `*.npz`, `*.pt` or `*.onnx`, and no file over
    5 MB outside the allowlist.
 7. Dependency guard: `swift package dump-package` shows no dependencies.
 
-Steps 3 (wire fixtures) and 4 (trace replay) arrive with the slices that add them.
+Step 3 (wire fixtures) arrives with the slice that adds them.
 
 ## Licence
 
