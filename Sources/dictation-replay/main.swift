@@ -3,10 +3,12 @@
 //
 // Usage:
 //   CohereBench convert <snapshot> <out>
-//   CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>] [--idle-s <s>] [--refresh-ms <n>]
+//   CohereBench eval <model> <manifest.jsonl> <out.jsonl> [--mode verbatim|clean] [--metallib <path>] [--limit <N>] [--idle-s <s>] [--refresh-ms <n>] [--dictionary <file>] [--bias-weight <w>] [--bias-budget <B>] [--bias-first-token-cap <c>] [--bias-cooldown <n>]
 //     --idle-s: leave the engine unused this long before each clip, so each clip's
 //       encoder time shows the GPU-residency wait after an idle gap (default 0).
 //     --refresh-ms: call `refreshResidency()` this often during the gap, as a live feed would.
+//     --dictionary: UTF-8 file with one bias phrase per line (enables decoder biasing).
+//     --bias-weight, --bias-budget, --bias-first-token-cap, --bias-cooldown: decoder bias knobs (`--bias-weight 0` disables biasing bit-for-bit).
 //   CohereBench word-times <model> <manifest.jsonl> [--out <out.jsonl>] [--mode verbatim|clean] [--metallib <path>]
 //   CohereBench --word-times <manifest.jsonl> --model <model> [--out <out.jsonl>] [--mode verbatim|clean] [--metallib <path>]
 //   CohereBench encode-tokens <model-or-snapshot> <input.jsonl>
@@ -36,6 +38,12 @@
 //       live fields of the summary are empty).
 //     --final-auto-language: the whole-take final pass detects the language itself, as the
 //       app's does, instead of taking the clip's.
+//     --dictionary <file>: UTF-8 file with one bias phrase per line for greedy decoder biasing.
+//     --bias-weight <w>: master bias weight (default 2.0 when --dictionary is set; 0 disables biasing bit-for-bit).
+//     --bias-budget <B>: per-phrase budget multiplier (total phrase bonus <= B * w nats; default 2.0).
+//     --bias-first-token-cap <c>: first-token bonus cap multiplier (default 0.5).
+//     --bias-cooldown <n>: decode steps to suppress a phrase after completion (default 8).
+//     --bias-live [on|off]: also apply dictionary biasing to live windows and pause passes (default off).
 //     --preferred: comma-separated device languages (`en,zh`, the app's `Locale.preferredLanguages`):
 //       the languages a mixed take's final pass may try, and whose scripts live steps and
 //       pause passes may write (`CohereSuppressedScripts`).
@@ -188,6 +196,12 @@ struct LiveSettings {
     var pauseDetection = CoherePauseDetection()
     var finalOnly = false
     var finalAutoLanguage = false
+    var dictionaryPath: String?
+    var biasWeight = CohereBias.defaultWeight
+    var biasBudget = CohereBias.defaultBudget
+    var biasFirstTokenCap = CohereBias.defaultFirstTokenCap
+    var biasCooldown = CohereBias.defaultCooldown
+    var biasLive = false
 }
 
 /// One pass over the manifest. `name` is nil for a run without `--variant`.
@@ -274,9 +288,53 @@ func applyLiveSetting(_ args: [String], at index: Int, to settings: inout LiveSe
     case "--final-auto-language":
         settings.finalAutoLanguage = true
         return index + 1
+    case "--dictionary":
+        guard index + 1 < args.count else { exit(2) }
+        settings.dictionaryPath = args[index + 1]
+        return index + 2
+    case "--bias-weight":
+        guard index + 1 < args.count, let w = Double(args[index + 1]), w.isFinite, w >= 0 else { exit(2) }
+        settings.biasWeight = w
+        return index + 2
+    case "--bias-budget":
+        guard index + 1 < args.count, let b = Double(args[index + 1]), b.isFinite, b >= 0 else { exit(2) }
+        settings.biasBudget = b
+        return index + 2
+    case "--bias-first-token-cap":
+        guard index + 1 < args.count, let c = Double(args[index + 1]), c.isFinite, c >= 0 else { exit(2) }
+        settings.biasFirstTokenCap = c
+        return index + 2
+    case "--bias-cooldown":
+        guard index + 1 < args.count, let n = Int(args[index + 1]), n >= 0 else { exit(2) }
+        settings.biasCooldown = n
+        return index + 2
+    case "--bias-live":
+        if index + 1 < args.count {
+            switch args[index + 1] {
+            case "on":
+                settings.biasLive = true
+                return index + 2
+            case "off":
+                settings.biasLive = false
+                return index + 2
+            default:
+                break
+            }
+        }
+        settings.biasLive = true
+        return index + 1
     default:
         return nil
     }
+}
+
+/// Loads one phrase per line from a UTF-8 dictionary file (empty/whitespace-only lines skipped).
+func loadDictionaryPhrases(path: String) throws -> [String] {
+    let expanded = NSString(string: path).expandingTildeInPath
+    let raw = try String(contentsOfFile: expanded, encoding: .utf8)
+    return raw.split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
 }
 
 func currentMemoryFootprint() -> (current: UInt64, peak: UInt64) {
@@ -445,7 +503,8 @@ func finalPassTranscription(
     language: String?,
     mode: String,
     threshold: Double,
-    scoring: Bool
+    scoring: Bool,
+    bias: CohereBias? = nil
 ) async throws -> (text: String, logProbs: [Float]) {
     guard samples.count >= CohereAudioFrontEnd.hopLength else { return ("", []) }
     let ranges = CohereAudioFrontEnd.chunkRanges(samples)
@@ -462,7 +521,8 @@ func finalPassTranscription(
             stopOnRepetition: true,
             captureActivations: true,
             scoring: scoring,
-            suppressing: []
+            suppressing: [],
+            bias: bias
         )
         let text = timer.droppingBlankWords(
             text: decoded.text,
@@ -550,7 +610,8 @@ func runEval(
     metallibPath: String?,
     limit: Int?,
     idleSeconds: Double = 0,
-    refreshMs: Int? = nil
+    refreshMs: Int? = nil,
+    bias: CohereBias? = nil
 ) async throws {
     let support = CohereDeviceSupport.current()
     let metalDevice = MTLCreateSystemDefaultDevice()
@@ -622,7 +683,7 @@ func runEval(
             try await Task.sleep(until: wake)
         }
 
-        let hyp = try await engine.transcribe(samples: samples, language: row.language, mode: mode)
+        let hyp = try await engine.transcribe(samples: samples, language: row.language, mode: mode, bias: bias)
         let timings = await engine.lastTimings
         let tokenIDs = await engine.lastTokenIDs
         peakGPUAlloc = max(peakGPUAlloc, metalDevice?.currentAllocatedSize ?? 0)
@@ -1115,8 +1176,29 @@ func runLivePass(
     let pauseText = (sileroPause
         ? "silero_pause=on(pre_roll=\(Int(pauseDetection.preRollSec * 1_000))ms off=\(pauseDetection.offFrames)x<\(pauseDetection.offThreshold) on=\(pauseDetection.onFrames)x>=\(pauseDetection.onThreshold))"
         : "silero_pause=off")
+    let finalBias: CohereBias?
+    if let dictionaryPath = settings.dictionaryPath {
+        let phrases = try loadDictionaryPhrases(path: dictionaryPath)
+        finalBias = CohereBias(
+            phrases: phrases,
+            weight: settings.biasWeight,
+            budget: settings.biasBudget,
+            firstTokenCap: settings.biasFirstTokenCap,
+            cooldown: settings.biasCooldown
+        )
+    } else {
+        finalBias = nil
+    }
+    let liveBias: CohereBias? = settings.biasLive ? finalBias : nil
+    let biasText: String
+    if let finalBias {
+        let activeCount = finalBias.sanitizedPhrases().count
+        biasText = "bias=on(phrases=\(activeCount) w=\(finalBias.weight) B=\(finalBias.budget) cap1=\(finalBias.firstTokenCap) cd=\(finalBias.cooldown) live=\(settings.biasLive ? "on" : "off"))"
+    } else {
+        biasText = "bias=off"
+    }
     fputs(
-        "[CohereBench] live\(tag) mode=\(defaultMode) speech_rms=\(speechRMSThreshold) chunk_ms=\(chunkMilliseconds) evidence=\(evidence) \(vetoText) \(pauseText)\n",
+        "[CohereBench] live\(tag) mode=\(defaultMode) speech_rms=\(speechRMSThreshold) chunk_ms=\(chunkMilliseconds) evidence=\(evidence) \(vetoText) \(pauseText) \(biasText)\n",
         stderr
     )
 
@@ -1198,7 +1280,8 @@ func runLivePass(
             wordTimer: wordTimer,
             externalStepVeto: externalVeto,
             voiceActivity: sileroModel?.makeStream(),
-            pauseAudio: pauseAudio
+            pauseAudio: pauseAudio,
+            bias: liveBias
         )
 
         var clipStepLines: [String] = []
@@ -1328,11 +1411,16 @@ func runLivePass(
                     language: batchLanguage,
                     mode: mode,
                     threshold: threshold,
-                    scoring: false
+                    scoring: false,
+                    bias: finalBias
                 ).text.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                batchText = try await engine.transcribe(samples: samples, language: batchLanguage, mode: mode)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                batchText = try await engine.transcribe(
+                    samples: samples,
+                    language: batchLanguage,
+                    mode: mode,
+                    bias: finalBias
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
             }
             batchProcSec = CFAbsoluteTimeGetCurrent() - batchStart
         }
@@ -1358,7 +1446,8 @@ func runLivePass(
                             language: language,
                             mode: mode,
                             threshold: threshold,
-                            scoring: false
+                            scoring: false,
+                            bias: finalBias
                         ).text
                     },
                     transcribeScored: { audio, language in
@@ -1369,7 +1458,8 @@ func runLivePass(
                             language: language,
                             mode: mode,
                             threshold: threshold,
-                            scoring: true
+                            scoring: true,
+                            bias: finalBias
                         )
                         let score = scored.logProbs.isEmpty
                             ? -Double.infinity
@@ -1381,8 +1471,9 @@ func runLivePass(
                 segmented = try await CohereSegmentedFinalPass.transcribe(
                     samples: samples,
                     stretches: stretches,
-                    transcribe: { try await engine.transcribe(samples: $0, language: $1, mode: mode) },
-                    transcribeScored: { try await engine.transcribeScored(samples: $0, language: $1, mode: mode) }
+                    engine: engine,
+                    mode: mode,
+                    bias: finalBias
                 )
             }
         }
@@ -1678,6 +1769,11 @@ do {
         var limit: Int?
         var idleSeconds = 0.0
         var refreshMs: Int?
+        var dictionaryPath: String?
+        var biasWeight = CohereBias.defaultWeight
+        var biasBudget = CohereBias.defaultBudget
+        var biasFirstTokenCap = CohereBias.defaultFirstTokenCap
+        var biasCooldown = CohereBias.defaultCooldown
         var argIndex = 4
         while argIndex + 1 < args.count {
             switch args[argIndex] {
@@ -1703,11 +1799,49 @@ do {
                     exit(2)
                 }
                 refreshMs = n
+            case "--dictionary":
+                dictionaryPath = args[argIndex + 1]
+            case "--bias-weight":
+                guard let w = Double(args[argIndex + 1]), w.isFinite, w >= 0 else {
+                    fputs("Invalid --bias-weight value\n", stderr)
+                    exit(2)
+                }
+                biasWeight = w
+            case "--bias-budget":
+                guard let b = Double(args[argIndex + 1]), b.isFinite, b >= 0 else {
+                    fputs("Invalid --bias-budget value\n", stderr)
+                    exit(2)
+                }
+                biasBudget = b
+            case "--bias-first-token-cap":
+                guard let c = Double(args[argIndex + 1]), c.isFinite, c >= 0 else {
+                    fputs("Invalid --bias-first-token-cap value\n", stderr)
+                    exit(2)
+                }
+                biasFirstTokenCap = c
+            case "--bias-cooldown":
+                guard let n = Int(args[argIndex + 1]), n >= 0 else {
+                    fputs("Invalid --bias-cooldown value\n", stderr)
+                    exit(2)
+                }
+                biasCooldown = n
             default:
                 fputs("Unknown option: \(args[argIndex])\n", stderr)
                 exit(2)
             }
             argIndex += 2
+        }
+        let evalBias: CohereBias?
+        if let dictionaryPath {
+            evalBias = CohereBias(
+                phrases: try loadDictionaryPhrases(path: dictionaryPath),
+                weight: biasWeight,
+                budget: biasBudget,
+                firstTokenCap: biasFirstTokenCap,
+                cooldown: biasCooldown
+            )
+        } else {
+            evalBias = nil
         }
         try await runEval(
             modelPath: args[1],
@@ -1717,7 +1851,8 @@ do {
             metallibPath: metallibPath,
             limit: limit,
             idleSeconds: idleSeconds,
-            refreshMs: refreshMs
+            refreshMs: refreshMs,
+            bias: evalBias
         )
     case "word-times", "--word-times":
         var modelPath: String?
