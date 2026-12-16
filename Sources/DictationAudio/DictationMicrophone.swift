@@ -34,7 +34,7 @@ public final class DictationMicrophone: DictationAudioSource {
     private let hearsReadyHapticForEngine: @Sendable () -> Bool
     private let hooks: DictationAudioHooks
     private var routeInfo: DictationRouteInfo?
-    private var feed: (any DictationCaptureFeed)?
+    private var makeFeed: (@MainActor (AVAudioFormat) throws -> any DictationCaptureFeed)?
     private var captureFormat: DictationCaptureFormat?
     private var engine: (any DictationCaptureEngine)?
     private var levelTask: Task<Void, Never>?
@@ -78,10 +78,10 @@ public final class DictationMicrophone: DictationAudioSource {
     // MARK: - DictationAudioSource
 
     public func start(
-        feeding feed: any DictationCaptureFeed,
+        feeding makeFeed: @escaping @MainActor (AVAudioFormat) throws -> any DictationCaptureFeed,
         format: DictationCaptureFormat
     ) async throws -> DictationStartTimings {
-        self.feed = feed
+        self.makeFeed = makeFeed
         self.captureFormat = format
         if let session {
             routeInfo = try await session.prepareForCapture(format)
@@ -90,8 +90,8 @@ public final class DictationMicrophone: DictationAudioSource {
             waitForPreferredRoute: format.waitForPreferredRoute,
             isCancelled: { [weak self] in self?.cancelled ?? true },
             makeEngine: { [weak self] in
-                guard let self else { throw VoiceInputError.audioCaptureUnavailable }
-                return try self.makeLiveEngine(feed: feed)
+                guard let self else { throw DictationCaptureError.audioCaptureUnavailable }
+                return try self.makeLiveEngine()
             }
         )
         metadata = engine?.metadata ?? [:]
@@ -99,8 +99,8 @@ public final class DictationMicrophone: DictationAudioSource {
     }
 
     public func rebuild() async throws {
-        guard !cancelled, let feed, var format = captureFormat else {
-            throw VoiceInputError.audioCaptureUnavailable
+        guard !cancelled, makeFeed != nil, var format = captureFormat else {
+            throw DictationCaptureError.audioCaptureUnavailable
         }
         await stopCurrentEngine(flush: true)
         format.waitForPreferredRoute = false
@@ -111,8 +111,8 @@ public final class DictationMicrophone: DictationAudioSource {
             waitForPreferredRoute: false,
             isCancelled: { [weak self] in self?.cancelled ?? true },
             makeEngine: { [weak self] in
-                guard let self else { throw VoiceInputError.audioCaptureUnavailable }
-                return try self.makeLiveEngine(feed: feed)
+                guard let self else { throw DictationCaptureError.audioCaptureUnavailable }
+                return try self.makeLiveEngine()
             }
         )
         metadata = engine?.metadata ?? [:]
@@ -127,11 +127,15 @@ public final class DictationMicrophone: DictationAudioSource {
         finishLevels()
     }
 
-    private func makeLiveEngine(feed: any DictationCaptureFeed) throws -> any DictationCaptureEngine {
+    private func makeLiveEngine() throws -> any DictationCaptureEngine {
+        guard let makeFeed else { throw DictationCaptureError.audioCaptureUnavailable }
         let session = session
         return try LiveMicrophoneCapture.start(
-            feed: feed,
+            makeFeed: makeFeed,
             configure: { engine in try session?.configure(engine) },
+            captureMetadata: { engine in
+                session?.captureMetadata(engine) ?? Self.engineMetadata(engine: engine)
+            },
             hearsReadyHaptic: hearsReadyHapticForEngine,
             hooks: hooks
         )
@@ -785,9 +789,11 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
     /// it. `DictationInputQueue` hands the feed 100 ms chunks, and the first audio with sound at once.
     /// A start failure releases the hardware before throwing, so a fallback can take the
     /// microphone.
+    @MainActor
     static func start(
-        feed: any DictationCaptureFeed,
+        makeFeed: @MainActor (AVAudioFormat) throws -> any DictationCaptureFeed,
         configure: (AVAudioEngine) throws -> Void,
+        captureMetadata: @escaping (AVAudioEngine) -> [String: String],
         hearsReadyHaptic: @escaping @Sendable () -> Bool,
         hooks: DictationAudioHooks
     ) throws -> LiveMicrophoneCapture {
@@ -805,9 +811,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
         let inputFormat = inputNode.outputFormat(forBus: 0)
         steps.buildMs = endStep()
         try DictationMicrophone.validateInputFormat(inputFormat)
-        if let preparing = feed as? any DictationCaptureFeedPreparing {
-            try preparing.prepare(for: inputFormat)
-        }
+        let feed = try makeFeed(inputFormat)
 
         let (levelStream, levelContinuation) = AsyncStream.makeStream(of: DictationLevelFrame.self)
         let spectrum = try VoiceSpectrumAnalyzer()

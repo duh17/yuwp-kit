@@ -34,17 +34,18 @@ public final class DictationFileSource: DictationAudioSource {
     }
 
     public func start(
-        feeding feed: any DictationCaptureFeed,
+        feeding makeFeed: @escaping @MainActor (AVAudioFormat) throws -> any DictationCaptureFeed,
         format _: DictationCaptureFormat
     ) async throws -> DictationStartTimings {
-        self.feed = feed
         isStopping = false
         let file = try AVAudioFile(forReading: url)
         let inputFormat = file.processingFormat
+        let feed = try makeFeed(inputFormat)
+        self.feed = feed
         let frameCapacity = AVAudioFrameCount(max(1, inputFormat.sampleRate * 0.1))
         let totalFrames = file.length
         guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCapacity) else {
-            throw VoiceInputError.audioConverterFailed("Cannot allocate file audio buffer")
+            throw DictationCaptureError.audioConverterFailed("Cannot allocate file audio buffer")
         }
         let firstCount = AVAudioFrameCount(min(Int64(frameCapacity), totalFrames))
         if firstCount > 0 {

@@ -50,7 +50,7 @@ struct DictationFileSourceTests {
         let feed = try DictationPCMFeed(from: format, to: format, sink: sink, level: .converted)
         let source = DictationFileSource(url: url, pace: .asFastAsPossible, clock: SystemDictationClock())
         let timings = try await source.start(
-            feeding: feed,
+            feeding: { _ in feed },
             format: DictationCaptureFormat(format: format)
         )
         #expect(timings.audioStartMs >= 0)
@@ -73,7 +73,7 @@ struct DictationFileSourceTests {
         let feed = try DictationPCMFeed(from: format, to: format, sink: sink, level: .converted)
         let source = DictationFileSource(url: url, pace: .realTime, clock: clock)
         let timings = try await source.start(
-            feeding: feed,
+            feeding: { _ in feed },
             format: DictationCaptureFormat(format: format)
         )
         #expect(timings.audioStartMs == 0)

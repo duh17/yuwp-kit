@@ -15,7 +15,7 @@ public protocol DictationPCMSink: AnyObject {
 }
 
 /// Converts each tap buffer with `DictationAudioConverter` and hands it to a sink.
-public final class DictationPCMFeed: DictationCaptureFeed, DictationCaptureFeedPreparing {
+public final class DictationPCMFeed: DictationCaptureFeed {
     /// `converted`: the delivered audio's RMS (the server's and Cohere's 16 kHz heartbeat);
     /// `native`: the spectrum's own level of the native-rate tap.
     public enum Level: Sendable {
@@ -40,19 +40,6 @@ public final class DictationPCMFeed: DictationCaptureFeed, DictationCaptureFeedP
         level: Level
     ) throws {
         try self.init(converter: DictationAudioConverter(from: inputFormat, to: targetFormat), sink: sink, level: level)
-    }
-
-    /// Creates the converter when the source starts with its input format.
-    public convenience init(
-        to targetFormat: AVAudioFormat?,
-        sink: any DictationPCMSink,
-        level: Level
-    ) {
-        self.init(converter: DictationAudioConverter(to: targetFormat), sink: sink, level: level)
-    }
-
-    public func prepare(for inputFormat: AVAudioFormat) throws {
-        try converter.prepare(for: inputFormat)
     }
 
     public func feed(_ buffer: AVAudioPCMBuffer, at _: AVAudioTime?, nativeLevel: Float) -> Float? {
@@ -90,30 +77,19 @@ public final class DictationPCMFeed: DictationCaptureFeed, DictationCaptureFeedP
 /// the input, plus the bounded resampler tail flush.
 public final class DictationAudioConverter {
     private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
-    private var isPrepared: Bool
     private let allocateBuffer: (AVAudioFormat, AVAudioFrameCount) -> AVAudioPCMBuffer?
 
-    /// Eager: the microphone input format is already known.
+    /// `inputFormat` is the attempt's native format: passthrough when it equals
+    /// `targetFormat` or there is no target.
     public init(from inputFormat: AVAudioFormat, to targetFormat: AVAudioFormat?) throws {
         if let targetFormat, inputFormat != targetFormat {
             guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-                throw VoiceInputError.audioConverterFailed("Cannot create microphone audio converter")
+                throw DictationCaptureError.audioConverterFailed("Cannot create microphone audio converter")
             }
             self.converter = converter
         } else {
             converter = nil
         }
-        self.targetFormat = targetFormat
-        isPrepared = true
-        allocateBuffer = { AVAudioPCMBuffer(pcmFormat: $0, frameCapacity: $1) }
-    }
-
-    /// Lazy: prepares from the source's input format before the engine starts.
-    public init(to targetFormat: AVAudioFormat?) {
-        converter = nil
-        self.targetFormat = targetFormat
-        isPrepared = false
         allocateBuffer = { AVAudioPCMBuffer(pcmFormat: $0, frameCapacity: $1) }
     }
 
@@ -124,43 +100,20 @@ public final class DictationAudioConverter {
         }
     ) {
         self.converter = converter
-        targetFormat = nil
-        isPrepared = true
         self.allocateBuffer = allocateBuffer
-    }
-
-    /// Builds the converter for `inputFormat`; passthrough when the formats match or there
-    /// is no target. Called before each engine start (and again on a rebuild, whose input
-    /// format may differ).
-    public func prepare(for inputFormat: AVAudioFormat) throws {
-        if let targetFormat, inputFormat != targetFormat {
-            guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-                throw VoiceInputError.audioConverterFailed("Cannot create microphone audio converter")
-            }
-            self.converter = converter
-        } else {
-            converter = nil
-        }
-        isPrepared = true
-    }
-
-    private func ensurePrepared(for inputFormat: AVAudioFormat) throws {
-        guard !isPrepared else { return }
-        try prepare(for: inputFormat)
     }
 
     /// Nil when there is nothing to deliver yet: an empty buffer, or legitimate converter
     /// buffering. NSError, `.error` (even without NSError) and allocation failure throw.
     public func convert(_ buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer? {
         guard buffer.frameLength > 0 else { return nil }
-        try ensurePrepared(for: buffer.format)
         guard let converter else { return buffer }
         let targetFormat = converter.outputFormat
         let frameCapacity = AVAudioFrameCount(ceil(
             Double(buffer.frameLength) * targetFormat.sampleRate / converter.inputFormat.sampleRate
         ))
         guard let converted = allocateBuffer(targetFormat, frameCapacity) else {
-            throw VoiceInputError.audioConverterFailed("Cannot allocate microphone conversion buffer")
+            throw DictationCaptureError.audioConverterFailed("Cannot allocate microphone conversion buffer")
         }
         var error: NSError?
         // AVAudioConverter invokes this synchronously within convert; each tap

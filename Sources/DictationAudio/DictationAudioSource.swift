@@ -13,12 +13,6 @@ public protocol DictationCaptureFeed: AnyObject {
     func captureLost(_ error: Error)
 }
 
-/// Optional feed hook called with the microphone input format before the engine starts,
-/// so a feed can build its converter off the real-time path.
-public protocol DictationCaptureFeedPreparing: AnyObject {
-    func prepare(for inputFormat: AVAudioFormat) throws
-}
-
 /// What an engine asks a source to capture.
 public struct DictationCaptureFormat: Sendable {
     /// Target audio format; nil means the source's native format.
@@ -41,19 +35,15 @@ public enum DictationPreferredRoute: Sendable, Equatable {
 
 /// What the app's audio session reports for this capture.
 public struct DictationRouteInfo: Sendable {
-    /// Port types and formats, for diagnostics.
-    public var metadata: [String: String]
     /// The current preferred route; queried while first audio is awaited.
     public var preferredRoute: @MainActor @Sendable () -> DictationPreferredRoute
     /// True once a route change landed since this capture's wait began.
     public var routeChangedSinceWaitBegan: @MainActor @Sendable () -> Bool
 
     public init(
-        metadata: [String: String] = [:],
         preferredRoute: @escaping @MainActor @Sendable () -> DictationPreferredRoute = { .notPreferred },
         routeChangedSinceWaitBegan: @escaping @MainActor @Sendable () -> Bool = { false }
     ) {
-        self.metadata = metadata
         self.preferredRoute = preferredRoute
         self.routeChangedSinceWaitBegan = routeChangedSinceWaitBegan
     }
