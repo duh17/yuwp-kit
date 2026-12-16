@@ -17,6 +17,8 @@
   `--bias-budget`, `--bias-first-token-cap`, `--bias-cooldown` and `--bias-live [on|off]`
   for the final pass and optional live windows/pause passes.
 - Rebuilt the Metal 4 metallibs for iPhone, iOS Simulator and macOS.
+- Telemetry note (`DictationAudio`): since 0.4.0, an FFT setup failure in `VoiceSpectrumAnalyzer`
+  is reported as `DictationCaptureError.audioConverterFailed`.
 
 ## 0.4.0
 
