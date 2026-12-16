@@ -47,6 +47,11 @@ public final class ManualDictationClock: DictationClock, @unchecked Sendable {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 if current >= deadline {
                     lock.unlock()
                     continuation.resume()

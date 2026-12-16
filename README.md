@@ -18,7 +18,7 @@ MLX.
 |---|---|---|
 | `CohereKit` | library | Cohere Transcribe 2 on Metal 4: front end, encoder and decoder, live session, final-pass planning, word timing, Silero VAD pause detection, and the model converter |
 | `DictationCore` | library | Shared dictation types (Foundation only): events, take state, correction phases, text rules, word diff and UTF-16 revision offsets |
-| `DictationTesting` | library | Codable trace rows, `ManualDictationClock` and deterministic trace replay through `DictationTake` |
+| `DictationTesting` | library | Codable trace rows and `ManualDictationClock` for deterministic tests |
 | `dictation-replay` | executable (macOS) | Replays audio through the live pipeline and writes step rows; also `convert`, `eval`, `word-times` and kernel checks. It is Oppi's former `CohereBench`, so its usage text still says `CohereBench` |
 
 Platforms: iOS 26 and macOS 14. Code that needs Metal 4 is marked `@available(iOS 26,

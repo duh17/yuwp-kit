@@ -36,7 +36,7 @@ let package = Package(
         ),
         // Shared dictation types: Foundation only, no dependencies.
         .target(name: "DictationCore"),
-        // Trace rows, a manual clock and trace replay for deterministic tests.
+        // Trace rows and a manual clock for deterministic tests.
         .target(
             name: "DictationTesting",
             dependencies: ["DictationCore"]

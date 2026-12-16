@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import DictationCore
+@testable import DictationCore
 
 @Suite("DictationTake replace state")
 struct DictationTakeTests {
@@ -151,12 +151,24 @@ struct DictationTakeTests {
         var take = DictationTake()
         take.apply(.partialTranscript("hel"), at: clock.now)
         #expect(take.text == "hel")
-        #expect(take.visibleActiveSuffixLength(in: "hel") == 3)
+        #expect(!take.isTracking, "a partial resets the replace state")
 
+        take.apply(.partialTranscript("hello"), at: clock.now)
+        #expect(take.text == "hello", "a partial replaces the volatile tail")
+
+        take.apply(.partialTranscript("hel"), at: clock.now)
         take.apply(.appendFinalTranscript("lo"), at: clock.now)
-        #expect(take.text == "hello")
-        #expect(take.committed == "hello")
+        #expect(take.text == "lo", "append keeps finalized text and drops the partial tail")
+        #expect(take.committed == "")
         #expect(take.active == "")
+        #expect(!take.isTracking)
+
+        take.apply(.partialTranscript(" world"), at: clock.now)
+        #expect(take.text == "lo world", "a later partial builds on finalized text")
+        #expect(!take.isTracking)
+
+        take.apply(.partialTranscript("x"), at: clock.now)
+        #expect(take.text == "lox")
 
         take.apply(.replaceFinalTranscript(
             "hello world",
@@ -188,6 +200,45 @@ struct DictationTakeTests {
 
         take.reset()
         #expect(take.text.isEmpty && take.committed.isEmpty && take.active.isEmpty && take.corrections.isEmpty)
+    }
+
+    @Test("Token-prefix boundaries are UTF-16 with emoji")
+    func tokenPrefixBoundaryIsUTF16WithEmoji() {
+        var take = DictationTake()
+        take.applyReplacement(
+            fullText: "😀😀 I am here now",
+            snap: false,
+            explicitCommittedText: "😀😀 I am",
+            explicitActiveText: nil
+        )
+        #expect(take.committed == "😀😀 I am")
+        #expect(take.active == "here now")
+        #expect(take.visibleActiveSuffixLength(in: "😀😀 I am here now") == "here now".utf16.count)
+
+        // The fuzzy character path still aligns across an emoji prefix.
+        var fuzzy = DictationTake()
+        fuzzy.applyReplacement(
+            fullText: "😀😀 I'm here now",
+            snap: false,
+            explicitCommittedText: "😀😀 I am",
+            explicitActiveText: nil
+        )
+        #expect(fuzzy.committed == "😀😀 I'm")
+        #expect(fuzzy.active == "here now")
+    }
+
+    @Test("Token-prefix boundaries are UTF-16 with CJK and emoji")
+    func tokenPrefixBoundaryIsUTF16WithCJK() {
+        var take = DictationTake()
+        take.applyReplacement(
+            fullText: "👍 我们去公园测试",
+            snap: false,
+            explicitCommittedText: "👍 我们去公园",
+            explicitActiveText: nil
+        )
+        #expect(take.committed == "👍 我们去公园")
+        #expect(take.active == "测试")
+        #expect(take.visibleActiveSuffixLength(in: "👍 我们去公园测试") == "测试".utf16.count)
     }
 }
 

@@ -4,8 +4,8 @@
 
 - Adds `DictationCore`: shared dictation events, take state, correction phases, text rules,
   the word diff and UTF-16 revision offsets. `CohereKit` behavior is unchanged.
-- Adds `DictationTesting`: Codable trace rows, `ManualDictationClock` and deterministic
-  trace replay through `DictationTake`.
+- Adds `DictationTesting`: Codable trace rows and `ManualDictationClock` for deterministic
+  tests.
 
 ## 0.1.1
 

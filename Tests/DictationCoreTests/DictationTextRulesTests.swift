@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import DictationCore
+@testable import DictationCore
 
 @Suite("DictationTextRules")
 struct DictationTextRulesTests {

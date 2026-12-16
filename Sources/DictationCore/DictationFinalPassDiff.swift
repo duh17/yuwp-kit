@@ -24,7 +24,7 @@ public struct DictationFinalPassDiff: Equatable, Sendable {
         /// (1 for a merge/split boundary change, otherwise max(removed, inserted)).
         public let wordCount: Int
 
-        public init(
+        init(
             removedText: String,
             insertedText: String,
             finalRange: NSRange,
@@ -45,7 +45,7 @@ public struct DictationFinalPassDiff: Equatable, Sendable {
         /// UTF-16 range in `finalText` to highlight (zero-length when punctuation was removed).
         public let finalRange: NSRange
 
-        public init(liveText: String, finalText: String, finalRange: NSRange) {
+        init(liveText: String, finalText: String, finalRange: NSRange) {
             self.liveText = liveText
             self.finalText = finalText
             self.finalRange = finalRange
@@ -75,7 +75,7 @@ public struct DictationFinalPassDiff: Equatable, Sendable {
     public let wordChanges: [WordChange]
     public let caseOrPunctuationChanges: [CaseOrPunctuationChange]
 
-    public init(
+    init(
         liveText: String,
         finalText: String,
         wordChanges: [WordChange],
@@ -563,7 +563,7 @@ public struct DictationLiveRetention: Equatable, Sendable {
     /// take is too long to align within the budget.
     public let missingRunMax: Int?
 
-    public init(committedWords: Int, missingRunMax: Int?) {
+    init(committedWords: Int, missingRunMax: Int?) {
         self.committedWords = committedWords
         self.missingRunMax = missingRunMax
     }
@@ -572,7 +572,7 @@ public struct DictationLiveRetention: Equatable, Sendable {
 extension DictationFinalPassDiff {
     /// Largest alignment matrix `liveRetention` builds (2 bytes a cell): about 2,000 × 2,000
     /// differing words.
-    public static let maxRetentionCells = 4_000_000
+    static let maxRetentionCells = 4_000_000
 
     /// Aligns the committed live words with the final words (LCS over normalized words, as
     /// the final-pass diff matches them, with CJK and kana per character so a different word
@@ -662,7 +662,7 @@ extension DictationFinalPassDiff.CaseOrPunctuationChange {
     /// The characters the final pass changed inside this token ("i" → "I" marks "I";
     /// "twice." → "twice?" marks "?"), in `finalText` UTF-16 offsets. Empty when
     /// punctuation was only removed: there is nothing left to mark.
-    public var changedCharacterRanges: [NSRange] {
+    var changedCharacterRanges: [NSRange] {
         guard finalRange.length > 0 else { return [] }
         let live = Array(liveText)
         let final = Array(finalText)
@@ -720,7 +720,7 @@ extension DictationFinalPassDiff {
         /// "added Y", "removed X") and each fold as its size ("N unchanged words").
         public let spokenText: String
 
-        public init(
+        init(
             text: String,
             wordRanges: [NSRange],
             quietRanges: [NSRange],
@@ -744,14 +744,14 @@ extension DictationFinalPassDiff {
         public let hiddenRange: NSRange
         public let hiddenWordCount: Int
 
-        public init(range: NSRange, hiddenRange: NSRange, hiddenWordCount: Int) {
+        init(range: NSRange, hiddenRange: NSRange, hiddenWordCount: Int) {
             self.range = range
             self.hiddenRange = hiddenRange
             self.hiddenWordCount = hiddenWordCount
         }
     }
 
-    public static let elisionMark = "…"
+    static let elisionMark = "…"
 
     /// - Parameters:
     ///   - caseAndPunctuation: Marks case and punctuation changes; folded away when false.

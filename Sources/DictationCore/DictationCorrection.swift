@@ -41,13 +41,20 @@ public struct DictationCorrection: Sendable, Equatable {
         self.landedAt = landedAt
     }
 
+    /// How long the landing phase holds before settling starts.
+    public static let landingDuration: Duration = .milliseconds(500)
+    /// How long the settling phase holds before the correction is settled.
+    public static let settlingDuration: Duration = .milliseconds(500)
+    /// How long Reduce Motion holds `.still`, the landing and settling spans together.
+    public static let stillDuration: Duration = landingDuration + settlingDuration
+
     /// The correction's phase at `now`: 0.5 s landing, 0.5 s settling, then settled;
     /// with motion off, `still` for 1 s then settled.
     public func phase(at now: ContinuousClock.Instant, reduceMotion: Bool) -> DictationCorrectionPhase {
         let elapsed = landedAt.duration(to: now)
-        if elapsed >= .milliseconds(1000) { return .settled }
+        if elapsed >= Self.stillDuration { return .settled }
         if reduceMotion { return .still }
-        if elapsed >= .milliseconds(500) { return .settling }
+        if elapsed >= Self.landingDuration { return .settling }
         return .landing
     }
 }

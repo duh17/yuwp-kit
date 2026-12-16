@@ -25,6 +25,8 @@ public struct DictationTake: Sendable, Equatable {
     /// Stored as text, not a raw count, so boundary protection survives
     /// word merges/splits and other length-changing corrections.
     private var protectedCommittedText = ""
+    /// Finalized text carried across volatile partials, as Oppi's manager keeps it.
+    private var finalizedText = ""
 
     public init() {}
 
@@ -37,7 +39,14 @@ public struct DictationTake: Sendable, Equatable {
         active = ""
         text = ""
         protectedCommittedText = ""
+        finalizedText = ""
         corrections = []
+    }
+
+    private mutating func resetTracking() {
+        committed = ""
+        active = ""
+        protectedCommittedText = ""
     }
 
     /// Applies one session event at `now`. Events that only change certainty or
@@ -49,19 +58,18 @@ public struct DictationTake: Sendable, Equatable {
     ) -> DictationTakeChange {
         switch event {
         case .partialTranscript(let value):
-            let base = text
-            committed = base
-            active = value
-            text = base + value
-            protectedCommittedText = ""
-            return DictationTakeChange(textChanged: !value.isEmpty, correctionAdded: false)
+            let newText = finalizedText + value
+            let changed = newText != text
+            resetTracking()
+            text = newText
+            return DictationTakeChange(textChanged: changed, correctionAdded: false)
 
         case .appendFinalTranscript(let delta):
-            text += delta
-            committed = text
-            active = ""
-            protectedCommittedText = text
-            return DictationTakeChange(textChanged: !delta.isEmpty, correctionAdded: false)
+            finalizedText += delta
+            let changed = finalizedText != text
+            resetTracking()
+            text = finalizedText
+            return DictationTakeChange(textChanged: changed, correctionAdded: false)
 
         case .replaceFinalTranscript(let value, let snap, let committedText, let activeText):
             let changed = value != text
@@ -100,10 +108,12 @@ public struct DictationTake: Sendable, Equatable {
         explicitActiveText: String? = nil
     ) {
         text = fullText
+        finalizedText = fullText
         let trimmedFullText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFullText.isEmpty else {
             reset()
             text = fullText
+            finalizedText = fullText
             return
         }
 
@@ -162,7 +172,7 @@ public struct DictationTake: Sendable, Equatable {
     }
 
     /// UTF-16 code units at the start of `displayText` that are committed.
-    public func committedVisiblePrefixLength(in displayText: String) -> Int {
+    func committedVisiblePrefixLength(in displayText: String) -> Int {
         let boundary = committedVisiblePrefixCharacterCount(in: displayText)
         guard boundary > 0 else { return 0 }
         let end = displayText.index(displayText.startIndex, offsetBy: min(boundary, displayText.count))
@@ -185,8 +195,8 @@ public struct DictationTake: Sendable, Equatable {
     }
 
     private mutating func applyBoundary(_ boundary: Int, in fullText: String) {
-        let clampedBoundary = max(0, min(boundary, fullText.count))
-        let boundaryIndex = fullText.index(fullText.startIndex, offsetBy: clampedBoundary)
+        let clampedBoundary = max(0, min(boundary, fullText.utf16.count))
+        let boundaryIndex = String.Index(utf16Offset: clampedBoundary, in: fullText)
         committed = String(fullText[..<boundaryIndex])
 
         var activeStart = boundaryIndex
@@ -249,10 +259,10 @@ public struct DictationTake: Sendable, Equatable {
         if activeStart > fullText.startIndex {
             let previous = fullText.index(before: activeStart)
             if isWhitespace(fullText[previous]) {
-                return fullText.distance(from: fullText.startIndex, to: previous)
+                return fullText[..<previous].utf16.count
             }
         }
-        return fullText.distance(from: fullText.startIndex, to: activeStart)
+        return fullText[..<activeStart].utf16.count
     }
 
     private static func inferredProtectedBoundary(in fullText: String, protectedText: String) -> Int? {
@@ -265,12 +275,12 @@ public struct DictationTake: Sendable, Equatable {
         guard !targetText.isEmpty, !fullText.isEmpty else { return nil }
 
         if fullText == targetText {
-            return fullText.count
+            return fullText.utf16.count
         }
 
         let separator = targetText + " "
         if fullText.hasPrefix(separator) {
-            return targetText.count
+            return targetText.utf16.count
         }
 
         if let tokenBoundary = bestTokenPrefixBoundary(for: targetText, in: fullText) {
@@ -319,7 +329,7 @@ public struct DictationTake: Sendable, Equatable {
         }
 
         guard let bestBoundary, bestSimilarity >= 0.6 else { return nil }
-        return bestBoundary
+        return full[..<bestBoundary].reduce(0) { $0 + $1.utf16.count }
     }
 
     private struct WordToken {

@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import DictationCore
+@testable import DictationCore
 
 @Suite("Dictation final-pass diff classification")
 struct DictationFinalPassDiffTests {
