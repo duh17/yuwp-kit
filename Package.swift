@@ -14,6 +14,7 @@ let package = Package(
     ],
     products: [
         .library(name: "CohereKit", targets: ["CohereKit"]),
+        .executable(name: "dictation-replay", targets: ["dictation-replay"]),
     ],
     dependencies: [],
     targets: [
@@ -30,6 +31,10 @@ let package = Package(
                 // Prebuilt Metal 4 shaders per platform, plus the stamp that records how.
                 .copy("Resources/Metal"),
             ]
+        ),
+        .executableTarget(
+            name: "dictation-replay",
+            dependencies: ["CohereKit"]
         ),
         .testTarget(
             name: "CohereKitTests",
