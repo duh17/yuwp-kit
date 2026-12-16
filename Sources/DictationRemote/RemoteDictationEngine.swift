@@ -343,6 +343,7 @@ public final class RemoteDictationSession: DictationEngineSession {
             await existing.value
             return
         }
+        guard !stopped else { return }
         stopped = true
         let task = Task<Void, Never> { @MainActor [weak self] in
             await self?.performStop()

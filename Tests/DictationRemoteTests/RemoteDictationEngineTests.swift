@@ -1228,6 +1228,57 @@ struct RemoteDictationEngineTests {
         #expect(collector.events.count == 1)
     }
 
+    @Test("Sequential stop calls are idempotent and preserve keptAudio, finalWords, and finalPassReport")
+    func sequentialStopsAreIdempotent() async throws {
+        let stopAttempt = NSLock()
+        nonisolated(unsafe) var stopCount = 0
+        let transport = FakeDictationTransport(
+            onStop: {
+                let callNumber: Int = stopAttempt.withLock {
+                    stopCount += 1
+                    return stopCount
+                }
+                if callNumber > 1 {
+                    throw ASRStreamTransportError.sessionClosed
+                }
+                return DictationTransportFinal(
+                    text: "finished once",
+                    committedText: "finished once",
+                    activeText: "",
+                    words: [DictationWord(word: "finished", start: 0.0, end: 0.4)]
+                )
+            }
+        )
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 1_600)
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-sequential-stop"),
+            audio: { source },
+            transport: { transport }
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US"), keepAudio: true),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+
+        _ = try await session.start()
+        #expect(await waitForCondition { transport.sentAudio.count == 1 })
+
+        await session.stop()
+        await session.stop()
+        await collector.waitUntilFinished()
+
+        #expect(collector.error == nil)
+        #expect(transport.stopCalls == 1)
+        #expect(transport.cancelCalls == 0)
+        #expect(source.stopFlushFlags == [true])
+        #expect(session.keptAudio?.pcm16.count == 3_200)
+        #expect(session.finalWords == [DictationWord(word: "finished", start: 0.0, end: 0.4)])
+        #expect(session.finalPassReport == DictationFinalPassReport(result: .finished, fallback: .none))
+        #expect(collector.events.count == 1)
+    }
+
     @Test("transport.stop failure runs offline fallback over kept audio")
     func transportStopFailureRunsFallback() async throws {
         let transport = FakeDictationTransport(
