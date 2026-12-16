@@ -97,7 +97,7 @@ public protocol CohereLiveEngine: Actor {
     ) async throws -> CohereWindowResult
 
     /// Asks the GPU to keep the engine's weights resident while it expects to be used soon;
-    /// cheap and safe to call often, from any thread. The live session calls it each step.
+    /// cheap and safe to call often, from any thread except a real-time audio thread. The live session calls it each step.
     nonisolated func refreshResidency()
 }
 

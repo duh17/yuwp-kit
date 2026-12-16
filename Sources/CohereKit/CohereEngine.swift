@@ -122,7 +122,7 @@ public actor CohereEngine: CohereLiveEngine {
     /// weights from GPU residency after a few seconds, and the next pass's first command
     /// buffer then waits for them. Call this while you expect to use the engine soon: on each
     /// audio feed or live step, or when a take starts. It never blocks and is safe to call
-    /// often, from any thread: the request runs on the engine's own utility queue, and a call
+    /// often, from any thread except a real-time audio thread (it may lock and allocate): the request runs on the engine's own utility queue, and a call
     /// made while a request is still queued or running is dropped. The engine runs no timer
     /// of its own, so the weights may still drop while nobody calls it.
     nonisolated public func refreshResidency() {
