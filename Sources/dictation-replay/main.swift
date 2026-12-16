@@ -658,17 +658,7 @@ func resolveBenchMetallibURL(explicitPath: String?) throws -> URL {
     if let explicitPath {
         return URL(fileURLWithPath: explicitPath)
     }
-    let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-    let sibling = execURL.deletingLastPathComponent().appendingPathComponent("Cohere.metallib")
-    if FileManager.default.fileExists(atPath: sibling.path) {
-        return sibling
-    }
-    let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        .appendingPathComponent("Cohere.metallib")
-    if FileManager.default.fileExists(atPath: cwdURL.path) {
-        return cwdURL
-    }
-    throw CohereError.metalLibraryNotFound
+    return try CohereKit.metallibURL()
 }
 
 @available(macOS 26, *)
