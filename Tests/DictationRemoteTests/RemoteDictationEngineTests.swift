@@ -180,6 +180,7 @@ private final class FakeAudioSource: DictationAudioSource {
     var startError: Error?
     var initialSamples: Int
     var onStopFlush: (() -> Void)?
+    var onStartFeedCreated: ((any DictationCaptureFeed) -> Void)?
     var requireAudioOnRebuild = false
 
     private(set) var startCalls = 0
@@ -213,6 +214,9 @@ private final class FakeAudioSource: DictationAudioSource {
         }
         self.feed = try makeFeed(inputFormat)
         isRunning = true
+        if let feed = self.feed {
+            onStartFeedCreated?(feed)
+        }
         if initialSamples > 0 {
             push(samples: initialSamples)
         }
@@ -247,6 +251,10 @@ private final class FakeAudioSource: DictationAudioSource {
 
     func push(samples: Int, amplitude: Float = 0.25) {
         _ = pushReturningLevel(samples: samples, amplitude: amplitude)
+    }
+
+    func triggerCaptureLost(_ error: Error) {
+        feed?.captureLost(error)
     }
 
     @discardableResult
@@ -1820,6 +1828,130 @@ struct RemoteDictationEngineTests {
             #expect(text == "pre-ready eof fallback" && snap)
         } else {
             Issue.record("Expected fallback transcript after pre-ready updates EOF")
+        }
+    }
+
+    @Test("Audio-thread capture failure is visible synchronously to immediate stop() and start()")
+    func audioThreadCaptureFailureIsVisibleSynchronously() async throws {
+        // Case 1: Capture fails mid-take and consumer immediately calls stop() in catch.
+        do {
+            let transport = FakeDictationTransport(
+                onStop: { DictationTransportFinal(text: "must not finalize truncated audio") }
+            )
+            let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-sync-capture-err-stop"),
+                audio: { source },
+                transport: { transport }
+            )
+            let session = try engine.makeSession(
+                DictationTakeRequest(locale: Locale(identifier: "en-US")),
+                preparation: DictationPreparation(),
+                clock: ManualDictationClock()
+            )
+
+            _ = try await session.start()
+            #expect(await waitForCondition { transport.sentAudio.count == 1 })
+
+            let expectedError = DictationCaptureError.audioConverterFailed("corrupted frame")
+            let consumerTask = Task<Error?, Never> { @MainActor in
+                do {
+                    for try await _ in session.events {}
+                    return nil
+                } catch {
+                    // Immediately call stop() before any async onTermination hop can run.
+                    await session.stop()
+                    return error
+                }
+            }
+
+            await Task.yield()
+            source.triggerCaptureLost(expectedError)
+            let caught = await consumerTask.value
+
+            #expect(caught as? DictationCaptureError == expectedError)
+            #expect(transport.stopCalls == 0, "stop() must not call transport.stop() after capture failure")
+            #expect(transport.cancelCalls == 1)
+            #expect(source.stopFlushFlags == [false])
+            #expect(session.finalPassReport == DictationFinalPassReport(result: .failed, fallback: .liveText))
+        }
+
+        // Case 2: Capture error occurs synchronously during start() before start() returns.
+        do {
+            let transport = FakeDictationTransport()
+            let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 0)
+            let expectedError = DictationCaptureError.audioConverterFailed("init conversion failed")
+            source.onStartFeedCreated = { feed in
+                feed.captureLost(expectedError)
+            }
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-sync-capture-err-start"),
+                audio: { source },
+                transport: { transport }
+            )
+            let session = try engine.makeSession(
+                DictationTakeRequest(locale: Locale(identifier: "en-US")),
+                preparation: DictationPreparation(),
+                clock: ManualDictationClock()
+            )
+
+            await #expect(throws: expectedError) {
+                _ = try await session.start()
+            }
+        }
+    }
+
+    @Test("languageHint prefers request.locale over preferredLanguages and falls back when locale has no language")
+    func languageHintPrefersRequestLocaleOverPreferredLanguages() async throws {
+        // Explicit take locale zh-CN wins over preferredLanguages ["en-US", "zh-Hans"].
+        do {
+            let transport = FakeDictationTransport(onStop: { DictationTransportFinal(text: "你好") })
+            let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-lang-locale"),
+                audio: { source },
+                transport: { transport }
+            )
+            let request = DictationTakeRequest(
+                locale: Locale(identifier: "zh-CN"),
+                preferredLanguages: [
+                    Locale.Language(identifier: "en-US"),
+                    Locale.Language(identifier: "zh-Hans"),
+                ]
+            )
+            let session = try engine.makeSession(
+                request,
+                preparation: DictationPreparation(),
+                clock: ManualDictationClock()
+            )
+            _ = try await session.start()
+            #expect(await waitForCondition { transport.startCalls.count == 1 })
+            #expect(transport.startCalls[0].language == "zh")
+            await session.stop()
+        }
+
+        // Locale without a language code falls back to preferredLanguages.first.
+        do {
+            let transport = FakeDictationTransport(onStop: { DictationTransportFinal(text: "hello") })
+            let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-lang-fallback"),
+                audio: { source },
+                transport: { transport }
+            )
+            let request = DictationTakeRequest(
+                locale: Locale(identifier: "_US"),
+                preferredLanguages: [Locale.Language(identifier: "en-US")]
+            )
+            let session = try engine.makeSession(
+                request,
+                preparation: DictationPreparation(),
+                clock: ManualDictationClock()
+            )
+            _ = try await session.start()
+            #expect(await waitForCondition { transport.startCalls.count == 1 })
+            #expect(transport.startCalls[0].language == "en")
+            await session.stop()
         }
     }
 

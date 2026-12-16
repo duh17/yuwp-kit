@@ -202,6 +202,10 @@ public final class RemoteDictationSession: DictationEngineSession {
     private var backendLost: Error?
     private var terminalError: Error?
 
+    private var effectiveTerminalError: Error? {
+        terminalError ?? captureState.error
+    }
+
     private struct TranscriptUpdate: Equatable {
         let text: String
         let snap: Bool
@@ -287,19 +291,21 @@ public final class RemoteDictationSession: DictationEngineSession {
             if let source = audioSource {
                 await source.stop(flush: false)
             }
-            if let terminalError {
-                throw terminalError
+            if let error = effectiveTerminalError {
+                failSession(error)
+                throw error
             }
             throw error
         }
 
-        if let terminalError {
+        if let error = effectiveTerminalError {
+            failSession(error)
             captureState.setMode(.stopped)
             readinessTask?.cancel()
             readinessTask = nil
             cancelTransportOnce()
             await audioSource?.stop(flush: false)
-            throw terminalError
+            throw error
         }
         if cancelled || stopped {
             captureState.setMode(.stopped)
@@ -327,7 +333,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         guard started, !stopped, !cancelled, audioContinuation != nil, let source = audioSource else {
             throw DictationCaptureError.audioCaptureUnavailable
         }
-        guard terminalError == nil else {
+        guard effectiveTerminalError == nil else {
             throw CancellationError()
         }
         do {
@@ -335,7 +341,7 @@ public final class RemoteDictationSession: DictationEngineSession {
                 try await source.rebuild()
             }
         } catch {
-            if error is CancellationError || terminalError != nil || cancelled {
+            if error is CancellationError || effectiveTerminalError != nil || cancelled {
                 throw CancellationError()
             }
             throw error
@@ -397,8 +403,12 @@ public final class RemoteDictationSession: DictationEngineSession {
             cancelCaptureAttempt?()
         }
 
+        if let error = effectiveTerminalError {
+            failSession(error)
+        }
+
         if let source = audioSource {
-            await source.stop(flush: terminalError == nil && !cancelled && recording)
+            await source.stop(flush: effectiveTerminalError == nil && !cancelled && recording)
         }
         captureStopped = true
         captureState.setMode(.stopped)
@@ -406,7 +416,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         guard !cancelled else { return }
 
         if !recording {
-            if terminalError != nil {
+            if effectiveTerminalError != nil {
                 finalPassReport = DictationFinalPassReport(result: .failed, fallback: .liveText)
             }
             cancelTransportOnce()
@@ -419,7 +429,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         }
 
         var transportFinal: DictationTransportFinal?
-        if backendLost == nil, terminalError == nil {
+        if backendLost == nil, effectiveTerminalError == nil {
             let audioSeconds = Double(keptPCM.sampleCount) / Double(RemoteKeptPCM.sampleRate)
             let limit = finalLimit(audioSeconds)
             let deadline = clock.now.advanced(by: limit)
@@ -441,7 +451,8 @@ public final class RemoteDictationSession: DictationEngineSession {
 
         guard !cancelled else { return }
 
-        guard terminalError == nil else {
+        if let error = effectiveTerminalError {
+            failSession(error)
             finalPassReport = DictationFinalPassReport(result: .failed, fallback: .liveText)
             return
         }
@@ -466,13 +477,13 @@ public final class RemoteDictationSession: DictationEngineSession {
     private func finishOverTransport() async -> StopTransportOutcome {
         // When Stop arrives before readiness, readinessTask closes audioContinuation
         // right after enqueuing `.ready` so buffered PCM flushes before transport.stop().
-        if readinessResolved || readinessTask == nil || terminalError != nil || backendLost != nil {
+        if readinessResolved || readinessTask == nil || effectiveTerminalError != nil || backendLost != nil {
             audioContinuation?.finish()
         }
         await audioDrainTask?.value
         audioDrainTask = nil
 
-        guard !cancelled, !Task.isCancelled, terminalError == nil, backendLost == nil, let transport else {
+        guard !cancelled, !Task.isCancelled, effectiveTerminalError == nil, backendLost == nil, let transport else {
             return .lost
         }
         if updatesStreamEnded {
@@ -496,7 +507,7 @@ public final class RemoteDictationSession: DictationEngineSession {
                     updatesListenTask = nil
                 }
             }
-            guard !cancelled, !Task.isCancelled, terminalError == nil, backendLost == nil else {
+            guard !cancelled, !Task.isCancelled, effectiveTerminalError == nil, backendLost == nil else {
                 return .lost
             }
             return .finished(final)
@@ -581,7 +592,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         audioContinuation = nil
         pendingAudioStream = nil
         keptPCM.removeAll()
-        if terminalError == nil {
+        if effectiveTerminalError == nil {
             eventContinuation.finish()
         }
         stopTask = nil
@@ -658,7 +669,7 @@ public final class RemoteDictationSession: DictationEngineSession {
                 }
 
                 guard let self, !Task.isCancelled, !self.cancelled,
-                      self.terminalError == nil, self.backendLost == nil else {
+                      self.effectiveTerminalError == nil, self.backendLost == nil else {
                     created.cancel()
                     return
                 }
@@ -675,7 +686,7 @@ public final class RemoteDictationSession: DictationEngineSession {
                 }
 
                 guard !Task.isCancelled, !self.cancelled,
-                      self.terminalError == nil, self.backendLost == nil else {
+                      self.effectiveTerminalError == nil, self.backendLost == nil else {
                     self.cancelTransportOnce()
                     return
                 }
@@ -690,7 +701,8 @@ public final class RemoteDictationSession: DictationEngineSession {
                     _ = Self.enqueueAudioInput(
                         .ready(created, infoBox.info),
                         into: audioContinuation,
-                        events: self.eventContinuation
+                        events: self.eventContinuation,
+                        captureState: self.captureState
                     )
                     if self.captureStopped {
                         audioContinuation.finish()
@@ -718,7 +730,7 @@ public final class RemoteDictationSession: DictationEngineSession {
             do {
                 for await input in audioStream {
                     try Task.checkCancellation()
-                    guard let self, !self.cancelled, self.terminalError == nil, self.backendLost == nil else {
+                    guard let self, !self.cancelled, self.effectiveTerminalError == nil, self.backendLost == nil else {
                         return
                     }
                     switch input {
@@ -762,7 +774,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         updatesListenTask = Task { @MainActor [weak self] in
             for await event in updates {
                 guard !Task.isCancelled, let self, !self.cancelled,
-                      self.terminalError == nil, self.backendLost == nil else {
+                      self.effectiveTerminalError == nil, self.backendLost == nil else {
                     return
                 }
 
@@ -805,7 +817,7 @@ public final class RemoteDictationSession: DictationEngineSession {
             }
 
             guard !Task.isCancelled, let self, !self.cancelled,
-                  self.terminalError == nil, self.backendLost == nil else {
+                  self.effectiveTerminalError == nil, self.backendLost == nil else {
                 return
             }
 
@@ -868,7 +880,7 @@ public final class RemoteDictationSession: DictationEngineSession {
     /// `.engineLost`, and `stop()` finishes via the offline fallback.
     private func loseBackend(_ error: Error) {
         guard !cancelled else { return }
-        guard recording, terminalError == nil else {
+        guard recording, effectiveTerminalError == nil else {
             failSession(error)
             return
         }
@@ -915,11 +927,11 @@ public final class RemoteDictationSession: DictationEngineSession {
     // MARK: - Helpers
 
     private static func languageHint(for request: DictationTakeRequest) -> String? {
-        if let preferred = request.preferredLanguages.first?.languageCode?.identifier, !preferred.isEmpty {
-            return preferred
-        }
         if let code = request.locale.language.languageCode?.identifier, !code.isEmpty {
             return code
+        }
+        if let preferred = request.preferredLanguages.first?.languageCode?.identifier, !preferred.isEmpty {
+            return preferred
         }
         return nil
     }
@@ -939,14 +951,14 @@ public final class RemoteDictationSession: DictationEngineSession {
         case .enqueued:
             return true
         case .dropped:
-            captureState?.setMode(.stopped)
+            captureState?.recordCaptureError(DictationCaptureError.captureBufferOverflow)
             events.finish(throwing: DictationCaptureError.captureBufferOverflow)
             continuation.finish()
             return false
         case .terminated:
             return false
         @unknown default:
-            captureState?.setMode(.stopped)
+            captureState?.recordCaptureError(DictationCaptureError.captureBufferOverflow)
             events.finish(throwing: DictationCaptureError.captureBufferOverflow)
             continuation.finish()
             return false
@@ -984,15 +996,29 @@ final class RemoteCaptureState: @unchecked Sendable {
 
     private let lock = NSLock()
     private var mode: Mode = .streaming
+    private var captureError: Error?
 
     var currentMode: Mode {
         lock.withLock { mode }
+    }
+
+    var error: Error? {
+        lock.withLock { captureError }
     }
 
     func setMode(_ newMode: Mode) {
         lock.withLock {
             if mode == .stopped { return }
             mode = newMode
+        }
+    }
+
+    func recordCaptureError(_ error: Error) {
+        lock.withLock {
+            if captureError == nil {
+                captureError = error
+            }
+            mode = .stopped
         }
     }
 }
@@ -1046,7 +1072,7 @@ final class RemotePCMSink: DictationPCMSink {
     }
 
     func conversionFailed(_ error: Error) {
-        captureState.setMode(.stopped)
+        captureState.recordCaptureError(error)
         events.finish(throwing: error)
         audio.finish()
     }
