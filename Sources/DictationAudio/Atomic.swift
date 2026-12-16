@@ -2,11 +2,14 @@ import Darwin
 
 /// Lock-free atomics that keep the audio kit's macOS 14 floor (Synchronization's
 /// `Atomic` needs macOS 15, and the input ring runs on the real-time thread).
+/// 64-bit, like the frame counters Oppi kept in `Int`: the input queue's `written`/`read`
+/// grow past 2^31 frames (about 12 h at 48 kHz, 3 h at 192 kHz) and must not trap on the
+/// real-time thread.
 final class DictationAtomicInt: @unchecked Sendable {
-    private let storage = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+    private let storage = UnsafeMutablePointer<Int64>.allocate(capacity: 1)
 
     init(_ value: Int) {
-        storage.pointee = Int32(value)
+        storage.pointee = Int64(value)
     }
 
     deinit {
@@ -14,20 +17,20 @@ final class DictationAtomicInt: @unchecked Sendable {
     }
 
     func load() -> Int {
-        Int(OSAtomicAdd32Barrier(0, storage))
+        Int(OSAtomicAdd64Barrier(0, storage))
     }
 
     func store(_ value: Int) {
-        let target = Int32(value)
+        let target = Int64(value)
         while true {
-            let old = OSAtomicAdd32Barrier(0, storage)
+            let old = OSAtomicAdd64Barrier(0, storage)
             if old == target { return }
-            if OSAtomicCompareAndSwap32Barrier(old, target, storage) { return }
+            if OSAtomicCompareAndSwap64Barrier(old, target, storage) { return }
         }
     }
 
     func add(_ delta: Int) -> Int {
-        Int(OSAtomicAdd32Barrier(Int32(delta), storage))
+        Int(OSAtomicAdd64Barrier(Int64(delta), storage))
     }
 }
 

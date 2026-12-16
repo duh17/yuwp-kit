@@ -876,6 +876,19 @@ struct DictationInputQueueTests {
         #expect(deliveries.chunks == [ramp(0..<10)])
     }
 
+    /// Frame counters are ever-growing: past 2^31 frames (about 12 h at 48 kHz, 3 h at
+    /// 192 kHz) the real-time thread must not trap.
+    @Test func frameCountersHoldMoreThanTwoToTheThirtyFirstFrames() {
+        let counter = DictationAtomicInt(0)
+        let base = (1 << 31) + 123
+        counter.store(base)
+        #expect(counter.load() == base)
+        #expect(counter.add(100) == base + 100)
+        #expect(counter.load() == base + 100)
+        counter.store(Int(Int32.max) + 1)
+        #expect(counter.load() == Int(Int32.max) + 1)
+    }
+
     /// Audio that does not fit behind a stalled consumer fails the take instead of vanishing.
     @Test func overflowBehindAStalledConsumerIsReportedOnce() throws {
         let release = DispatchSemaphore(value: 0)
