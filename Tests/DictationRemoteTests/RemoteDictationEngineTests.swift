@@ -176,6 +176,7 @@ private final class FakeAudioSource: DictationAudioSource {
     var startError: Error?
     var initialSamples: Int
     var onStopFlush: (() -> Void)?
+    var requireAudioOnRebuild = false
 
     private(set) var startCalls = 0
     private(set) var rebuildCalls = 0
@@ -221,6 +222,12 @@ private final class FakeAudioSource: DictationAudioSource {
         }
         feed?.flush()
         self.feed = try makeFeed(inputFormat)
+        if requireAudioOnRebuild {
+            let receivedLevel = pushReturningLevel(samples: max(1, initialSamples), amplitude: 0.4)
+            guard receivedLevel != nil else {
+                throw DictationCaptureError.audioCaptureUnavailable
+            }
+        }
     }
 
     func stop(flush: Bool) async {
@@ -235,9 +242,14 @@ private final class FakeAudioSource: DictationAudioSource {
     }
 
     func push(samples: Int, amplitude: Float = 0.25) {
-        guard let feed, samples > 0 else { return }
+        _ = pushReturningLevel(samples: samples, amplitude: amplitude)
+    }
+
+    @discardableResult
+    func pushReturningLevel(samples: Int, amplitude: Float = 0.25) -> Float? {
+        guard let feed, samples > 0 else { return nil }
         let frameCount = AVAudioFrameCount(samples)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else { return }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else { return nil }
         buffer.frameLength = frameCount
         if let data = buffer.floatChannelData?[0] {
             for i in 0 ..< samples {
@@ -246,7 +258,9 @@ private final class FakeAudioSource: DictationAudioSource {
         }
         if let level = feed.feed(buffer, at: nil, nativeLevel: 0.2) {
             levelContinuation.yield(DictationLevelFrame(level: level))
+            return level
         }
+        return nil
     }
 }
 
@@ -1415,6 +1429,122 @@ struct RemoteDictationEngineTests {
 
         await session.stop()
         #expect(transport.stopCalls == 1)
+    }
+
+    @Test("After engineLost, levels keep emitting and rebuildCapture still succeeds with live audio")
+    func backendLossPreservesLevelsAndRebuildCapture() async throws {
+        let transport = FakeDictationTransport()
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+        source.requireAudioOnRebuild = true
+        let fallback = FakeOfflineFallback { _, _ in "rebuilt after loss" }
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-loss-levels-rebuild"),
+            audio: { source },
+            transport: { transport },
+            fallback: fallback
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US"), keepAudio: true),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+        let levelsTask = Task<[DictationLevelFrame], Never> {
+            var frames: [DictationLevelFrame] = []
+            for await frame in session.levels {
+                frames.append(frame)
+            }
+            return frames
+        }
+
+        _ = try await session.start()
+        #expect(await waitForCondition { transport.sentAudio.count == 1 })
+
+        transport.yield(.engineLost(TestTransportError("dropped")))
+        #expect(await waitForCondition {
+            collector.events.contains {
+                if case .engineLost = $0 { return true }
+                return false
+            }
+        })
+
+        // Pushing audio after backend loss must still yield live levels and keep PCM.
+        let postLossLevel = source.pushReturningLevel(samples: 800, amplitude: 0.5)
+        #expect(postLossLevel != nil && postLossLevel! > 0)
+
+        // Route-change rebuildCapture() requires feed.feed(...) to return a non-nil level.
+        try await session.rebuildCapture()
+        #expect(source.rebuildCalls == 1)
+
+        // Audio pushed after rebuild continues emitting levels and accumulating into keptPCM.
+        let postRebuildLevel = source.pushReturningLevel(samples: 800, amplitude: 0.6)
+        #expect(postRebuildLevel != nil && postRebuildLevel! > 0)
+
+        await session.stop()
+        await collector.waitUntilFinished()
+        let frames = await levelsTask.value
+
+        #expect(frames.count == 4, "initial + post-loss + rebuild probe + post-rebuild levels")
+        #expect(frames.allSatisfy { $0.level > 0 })
+        #expect(session.keptAudio?.pcm16.count == 6_400)
+        #expect(fallback.calls.count == 1)
+        #expect(fallback.calls[0].kept.pcm16.count == 6_400)
+        #expect(session.finalPassReport == DictationFinalPassReport(result: .failed, fallback: .appleOffline))
+    }
+
+    @Test("After engineLost, multi-buffer resampler tail flush drains every tail buffer into keptPCM")
+    func backendLossDrainsMultiBufferResamplerTail() throws {
+        let inputFormat = try #require(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let targetFormat = try DictationMicrophone.speechFormat()
+        let avConverter = try #require(AVAudioConverter(from: inputFormat, to: targetFormat))
+
+        var flushBufferAllocations = 0
+        let converter = DictationAudioConverter(converter: avConverter) { format, capacity in
+            if capacity == 4_096 {
+                // Force DictationAudioConverter.flush to drain the resampler tail across multiple buffers.
+                flushBufferAllocations += 1
+                return AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4)
+            }
+            return AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
+        }
+
+        let (audioStream, audioContinuation) = AsyncStream.makeStream(of: RemoteAudioInput.self)
+        let (_, eventContinuation) = AsyncThrowingStream.makeStream(of: DictationEvent.self)
+        _ = audioStream
+        let kept = RemoteKeptPCM(retainBytes: true)
+        let captureState = RemoteCaptureState()
+        let sink = RemotePCMSink(
+            audio: audioContinuation,
+            events: eventContinuation,
+            kept: kept,
+            captureState: captureState
+        )
+        let feed = DictationPCMFeed(converter: converter, sink: sink, level: .converted)
+
+        let inputFrames: AVAudioFrameCount = 2_400 // 50 ms at 48 kHz
+        let inputBuffer = try #require(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: inputFrames))
+        inputBuffer.frameLength = inputFrames
+        let channel = try #require(inputBuffer.floatChannelData?[0])
+        for i in 0 ..< Int(inputFrames) {
+            channel[i] = 0.25 * sin(2 * .pi * 440 * Float(i) / 48_000)
+        }
+        #expect(feed.feed(inputBuffer, at: nil, nativeLevel: 0.25) != nil)
+
+        // Simulate loseBackend: enter backendLost mode and finish audioContinuation.
+        captureState.setMode(.backendLost)
+        audioContinuation.finish()
+
+        let samplesBeforeFlush = kept.sampleCount
+        feed.flush()
+        let flushedSamples = kept.sampleCount - samplesBeforeFlush
+
+        #expect(flushBufferAllocations > 2, "resampler tail should span multiple 4-frame flush buffers")
+        #expect(flushedSamples > 4, "must drain past the first 4-frame tail buffer instead of aborting")
     }
 
     // MARK: - DictationFileSource & Format Conversion

@@ -136,7 +136,7 @@ public final class RemoteDictationEngine: DictationEngine {
 
 /// Readiness shares the PCM drain's ordering lane so only the drain sends audio,
 /// and buffered pre-ready chunks always flush ahead of live audio and `stop()`.
-private enum RemoteAudioInput: Sendable {
+enum RemoteAudioInput: Sendable {
     case pcm(Data)
     case ready(any DictationTransport, DictationEngineInfo?)
 }
@@ -177,6 +177,7 @@ public final class RemoteDictationSession: DictationEngineSession {
 
     private let eventContinuation: AsyncThrowingStream<DictationEvent, Error>.Continuation
     private let keptPCM: RemoteKeptPCM
+    private let captureState = RemoteCaptureState()
 
     private var audioSource: (any DictationAudioSource)?
     private var transport: (any DictationTransport)?
@@ -275,6 +276,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         do {
             captureTimings = try await startAudioCapture(audioContinuation: audioContinuation)
         } catch {
+            captureState.setMode(.stopped)
             readinessTask?.cancel()
             readinessTask = nil
             cancelTransportOnce()
@@ -291,6 +293,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         }
 
         if let terminalError {
+            captureState.setMode(.stopped)
             readinessTask?.cancel()
             readinessTask = nil
             cancelTransportOnce()
@@ -298,6 +301,7 @@ public final class RemoteDictationSession: DictationEngineSession {
             throw terminalError
         }
         if cancelled || stopped {
+            captureState.setMode(.stopped)
             readinessTask?.cancel()
             readinessTask = nil
             cancelTransportOnce()
@@ -356,6 +360,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         guard !cancelled else { return }
         cancelled = true
         stopped = true
+        captureState.setMode(.stopped)
 
         cancelCaptureAttempt?()
         stopTask?.cancel()
@@ -395,6 +400,7 @@ public final class RemoteDictationSession: DictationEngineSession {
             await source.stop(flush: terminalError == nil && !cancelled && recording)
         }
         captureStopped = true
+        captureState.setMode(.stopped)
 
         guard !cancelled else { return }
 
@@ -546,6 +552,7 @@ public final class RemoteDictationSession: DictationEngineSession {
     }
 
     private func cleanupAfterStop() {
+        captureState.setMode(.stopped)
         readinessTask?.cancel()
         readinessTask = nil
         audioDrainTask?.cancel()
@@ -580,7 +587,8 @@ public final class RemoteDictationSession: DictationEngineSession {
         let sink = RemotePCMSink(
             audio: audioContinuation,
             events: eventContinuation,
-            kept: keptPCM
+            kept: keptPCM,
+            captureState: captureState
         )
         let speechFormat = try DictationMicrophone.speechFormat()
         let makeFeed: @MainActor (AVAudioFormat) throws -> any DictationCaptureFeed = { inputFormat in
@@ -834,6 +842,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         guard backendLost == nil else { return }
         backendLost = error
 
+        captureState.setMode(.backendLost)
         audioContinuation?.finish()
         readinessTask?.cancel()
         readinessTask = nil
@@ -851,6 +860,7 @@ public final class RemoteDictationSession: DictationEngineSession {
     private func failSession(_ error: Error) {
         guard !cancelled, terminalError == nil else { return }
         terminalError = error
+        captureState.setMode(.stopped)
         cancelCaptureAttempt?()
         eventContinuation.finish(throwing: error)
         audioContinuation?.finish()
@@ -889,18 +899,21 @@ public final class RemoteDictationSession: DictationEngineSession {
     nonisolated fileprivate static func enqueueAudioInput(
         _ input: RemoteAudioInput,
         into continuation: AsyncStream<RemoteAudioInput>.Continuation,
-        events: AsyncThrowingStream<DictationEvent, Error>.Continuation
+        events: AsyncThrowingStream<DictationEvent, Error>.Continuation,
+        captureState: RemoteCaptureState? = nil
     ) -> Bool {
         switch continuation.yield(input) {
         case .enqueued:
             return true
         case .dropped:
+            captureState?.setMode(.stopped)
             events.finish(throwing: DictationCaptureError.captureBufferOverflow)
             continuation.finish()
             return false
         case .terminated:
             return false
         @unknown default:
+            captureState?.setMode(.stopped)
             events.finish(throwing: DictationCaptureError.captureBufferOverflow)
             continuation.finish()
             return false
@@ -927,33 +940,80 @@ public final class RemoteDictationSession: DictationEngineSession {
 
 // MARK: - PCM Sink & Kept Audio
 
+/// Lock-protected capture state shared between `@MainActor` (`RemoteDictationSession`)
+/// and the audio consumer thread (`RemotePCMSink`).
+final class RemoteCaptureState: @unchecked Sendable {
+    enum Mode {
+        case streaming
+        case backendLost
+        case stopped
+    }
+
+    private let lock = NSLock()
+    private var mode: Mode = .streaming
+
+    var currentMode: Mode {
+        lock.withLock { mode }
+    }
+
+    func setMode(_ newMode: Mode) {
+        lock.withLock {
+            if mode == .stopped { return }
+            mode = newMode
+        }
+    }
+}
+
 /// Frames converted 16 kHz Float32 buffers as s16le Int16 PCM chunks on the session's
 /// bounded queue, while also appending to `keptPCM` for offline fallback / archival.
-private final class RemotePCMSink: DictationPCMSink {
+final class RemotePCMSink: DictationPCMSink {
     private let audio: AsyncStream<RemoteAudioInput>.Continuation
     private let events: AsyncThrowingStream<DictationEvent, Error>.Continuation
     private let kept: RemoteKeptPCM
+    private let captureState: RemoteCaptureState
 
     init(
         audio: AsyncStream<RemoteAudioInput>.Continuation,
         events: AsyncThrowingStream<DictationEvent, Error>.Continuation,
-        kept: RemoteKeptPCM
+        kept: RemoteKeptPCM,
+        captureState: RemoteCaptureState
     ) {
         self.audio = audio
         self.events = events
         self.kept = kept
+        self.captureState = captureState
     }
 
     func receive(_ buffer: AVAudioPCMBuffer) throws -> Bool {
+        let mode = captureState.currentMode
+        guard mode != .stopped else { return false }
         let pcmData = RemoteDictationSession.convertToInt16PCM(buffer: buffer)
         guard !pcmData.isEmpty else {
             throw DictationCaptureError.audioConverterFailed("Microphone PCM data unavailable")
         }
         kept.append(pcmData)
-        return RemoteDictationSession.enqueueAudioInput(.pcm(pcmData), into: audio, events: events)
+        switch mode {
+        case .streaming:
+            if RemoteDictationSession.enqueueAudioInput(
+                .pcm(pcmData),
+                into: audio,
+                events: events,
+                captureState: captureState
+            ) {
+                return true
+            }
+            // If loseBackend finished `audio` right after we read `.streaming`, keep
+            // returning true so levels, rebuildCapture(), and tail flush stay active.
+            return captureState.currentMode == .backendLost
+        case .backendLost:
+            return true
+        case .stopped:
+            return false
+        }
     }
 
     func conversionFailed(_ error: Error) {
+        captureState.setMode(.stopped)
         events.finish(throwing: error)
         audio.finish()
     }
@@ -966,7 +1026,7 @@ private final class RemotePCMSink: DictationPCMSink {
 /// Thread-safe accumulator for the take's 16 kHz mono s16le PCM.
 /// Bounded to 30 minutes (~57.6 MB) and stored in 1-second chunks so the capture thread
 /// avoids copying earlier audio.
-private final class RemoteKeptPCM: @unchecked Sendable {
+final class RemoteKeptPCM: @unchecked Sendable {
     static let sampleRate = 16_000
     static let maxByteCount = 16_000 * 60 * 30 * 2
     static let chunkByteCount = 16_000 * 2
