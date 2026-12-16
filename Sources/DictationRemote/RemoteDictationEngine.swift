@@ -64,8 +64,6 @@ public final class RemoteDictationEngine: DictationEngine {
     private let fallback: (any DictationOfflineFallback)?
     private let readyTimeout: Duration
     private let preReadyBufferBytes: Int
-    private let finalLimit: @Sendable (_ audioSeconds: Double) -> Duration
-    private let fallbackTimeLimit: @Sendable (_ sampleCount: Int) -> Duration
 
     public init(
         id: DictationEngineID,
@@ -83,14 +81,12 @@ public final class RemoteDictationEngine: DictationEngine {
         self.fallback = fallback
         self.readyTimeout = readyTimeout
         self.preReadyBufferBytes = max(0, preReadyBufferBytes)
-        self.finalLimit = Self.defaultFinalLimit(audioSeconds:)
-        self.fallbackTimeLimit = Self.defaultFallbackTimeLimit(sampleCount:)
     }
 
     /// How long `stop()` waits for the transport to drain and return its final transcript:
     /// 3 s + 0.2 s per audio second (up to 60 s server budget) + 5 s network margin,
     /// floored at 15 s and capped at 65 s.
-    public nonisolated static func defaultFinalLimit(audioSeconds: Double) -> Duration {
+    nonisolated static func defaultFinalLimit(audioSeconds: Double) -> Duration {
         let serverMs = min(60_000, 3_000 + 200 * max(0, audioSeconds))
         return .milliseconds(Int(min(65_000, max(15_000, serverMs + 5_000))))
     }
@@ -121,9 +117,7 @@ public final class RemoteDictationEngine: DictationEngine {
             transportFactory: transportFactory,
             fallback: fallback,
             readyTimeout: readyTimeout,
-            preReadyBufferBytes: preReadyBufferBytes,
-            finalLimit: finalLimit,
-            fallbackTimeLimit: fallbackTimeLimit
+            preReadyBufferBytes: preReadyBufferBytes
         )
     }
 
@@ -151,12 +145,12 @@ private enum StopTransportOutcome: Sendable {
 }
 
 @MainActor
-public final class RemoteDictationSession: DictationEngineSession {
+final class RemoteDictationSession: DictationEngineSession {
     /// Tap chunks the internal PCM queue may buffer ahead of the drain before overflow.
     nonisolated static let pcmBufferLimit = 256
 
-    public let events: AsyncThrowingStream<DictationEvent, Error>
-    public var levels: AsyncStream<DictationLevelFrame> {
+    let events: AsyncThrowingStream<DictationEvent, Error>
+    var levels: AsyncStream<DictationLevelFrame> {
         if let audioSource {
             return audioSource.levels
         }
@@ -166,10 +160,10 @@ public final class RemoteDictationSession: DictationEngineSession {
         return ensureAudioSource().levels
     }
 
-    public private(set) var metrics: DictationEngineMetrics?
-    public private(set) var finalPassReport = DictationFinalPassReport()
-    public private(set) var keptAudio: DictationKeptAudio?
-    public private(set) var finalWords: [DictationWord]?
+    private(set) var metrics: DictationEngineMetrics?
+    private(set) var finalPassReport = DictationFinalPassReport()
+    private(set) var keptAudio: DictationKeptAudio?
+    private(set) var finalWords: [DictationWord]?
 
     private let request: DictationTakeRequest
     private let clock: any DictationClock
@@ -178,8 +172,6 @@ public final class RemoteDictationSession: DictationEngineSession {
     private let fallback: (any DictationOfflineFallback)?
     private let readyTimeout: Duration
     private let preReadyBufferBytes: Int
-    private let finalLimit: @Sendable (_ audioSeconds: Double) -> Duration
-    private let fallbackTimeLimit: @Sendable (_ sampleCount: Int) -> Duration
 
     private let eventContinuation: AsyncThrowingStream<DictationEvent, Error>.Continuation
     private let keptPCM: RemoteKeptPCM
@@ -238,9 +230,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         transportFactory: @escaping @Sendable () async throws -> any DictationTransport,
         fallback: (any DictationOfflineFallback)?,
         readyTimeout: Duration,
-        preReadyBufferBytes: Int,
-        finalLimit: @escaping @Sendable (_ audioSeconds: Double) -> Duration,
-        fallbackTimeLimit: @escaping @Sendable (_ sampleCount: Int) -> Duration
+        preReadyBufferBytes: Int
     ) {
         self.request = request
         self.clock = clock
@@ -249,8 +239,6 @@ public final class RemoteDictationSession: DictationEngineSession {
         self.fallback = fallback
         self.readyTimeout = readyTimeout
         self.preReadyBufferBytes = preReadyBufferBytes
-        self.finalLimit = finalLimit
-        self.fallbackTimeLimit = fallbackTimeLimit
         self.keptPCM = RemoteKeptPCM(retainBytes: fallback != nil || request.keepAudio)
 
         let (events, eventContinuation) = AsyncThrowingStream.makeStream(of: DictationEvent.self)
@@ -258,7 +246,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         self.eventContinuation = eventContinuation
     }
 
-    public func start() async throws -> DictationStartTimings {
+    func start() async throws -> DictationStartTimings {
         guard !cancelled, !stopped else {
             throw CancellationError()
         }
@@ -325,7 +313,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         )
     }
 
-    public func rebuildCapture() async throws {
+    func rebuildCapture() async throws {
         guard started, !stopped, !cancelled, audioContinuation != nil, let source = audioSource else {
             throw DictationCaptureError.audioCaptureUnavailable
         }
@@ -344,7 +332,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         }
     }
 
-    public func stop() async {
+    func stop() async {
         guard !cancelled else { return }
         if let existing = stopTask {
             await existing.value
@@ -359,7 +347,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         await task.value
     }
 
-    public func cancel() async {
+    func cancel() async {
         guard !cancelled else { return }
         if stopped, stopTask == nil {
             return
@@ -431,7 +419,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         var transportFinal: DictationTransportFinal?
         if backendLost == nil, effectiveTerminalError == nil {
             let audioSeconds = Double(keptPCM.sampleCount) / Double(RemoteKeptPCM.sampleRate)
-            let limit = finalLimit(audioSeconds)
+            let limit = RemoteDictationEngine.defaultFinalLimit(audioSeconds: audioSeconds)
             let deadline = clock.now.advanced(by: limit)
             let outcome = try? await RemoteClockWait.waitUntil(deadline, on: clock) { @MainActor [weak self] in
                 await self?.finishOverTransport() ?? .lost
@@ -560,7 +548,7 @@ public final class RemoteDictationSession: DictationEngineSession {
         }
         var text = ""
         if let fallback, !kept.pcm16.isEmpty {
-            let limit = fallbackTimeLimit(kept.pcm16.count / 2)
+            let limit = RemoteDictationEngine.defaultFallbackTimeLimit(sampleCount: kept.pcm16.count / 2)
             let deadline = clock.now.advanced(by: limit)
             let locale = request.locale
             do {
