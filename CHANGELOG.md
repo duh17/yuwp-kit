@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Adds `DictationAudio` (microphone and file audio sources, capture feed, converter and
   spectrum levels) and the dictation engine protocol types in `DictationCore`.
