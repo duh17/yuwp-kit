@@ -157,7 +157,13 @@ public final class RemoteDictationSession: DictationEngineSession {
 
     public let events: AsyncThrowingStream<DictationEvent, Error>
     public var levels: AsyncStream<DictationLevelFrame> {
-        ensureAudioSource().levels
+        if let audioSource {
+            return audioSource.levels
+        }
+        if cancelled || stopped {
+            return AsyncStream { $0.finish() }
+        }
+        return ensureAudioSource().levels
     }
 
     public private(set) var metrics: DictationEngineMetrics?
@@ -190,6 +196,8 @@ public final class RemoteDictationSession: DictationEngineSession {
     private var updatesListenTask: Task<Void, Never>?
     private var cancelCaptureAttempt: (() -> Void)?
     private var stopTask: Task<Void, Never>?
+    private var audioSourceStopTask: Task<Void, Never>?
+    private var audioSourceStopped = false
 
     private var started = false
     private var recording = false
@@ -281,38 +289,26 @@ public final class RemoteDictationSession: DictationEngineSession {
         do {
             captureTimings = try await startAudioCapture(audioContinuation: audioContinuation)
         } catch {
-            captureState.setMode(.stopped)
-            readinessTask?.cancel()
-            readinessTask = nil
-            cancelTransportOnce()
-            self.audioContinuation?.finish()
-            self.audioContinuation = nil
-            self.pendingAudioStream = nil
-            if let source = audioSource {
-                await source.stop(flush: false)
+            if let terminal = effectiveTerminalError {
+                failSession(terminal)
+                await cleanupAfterFailedStart(finishEventsWith: terminal)
+                throw terminal
             }
-            if let error = effectiveTerminalError {
-                failSession(error)
-                throw error
+            if cancelled || stopped {
+                await cleanupAfterFailedStart(finishEventsWith: nil)
+                throw CancellationError()
             }
+            await cleanupAfterFailedStart(finishEventsWith: error)
             throw error
         }
 
-        if let error = effectiveTerminalError {
-            failSession(error)
-            captureState.setMode(.stopped)
-            readinessTask?.cancel()
-            readinessTask = nil
-            cancelTransportOnce()
-            await audioSource?.stop(flush: false)
-            throw error
+        if let terminal = effectiveTerminalError {
+            failSession(terminal)
+            await cleanupAfterFailedStart(finishEventsWith: terminal)
+            throw terminal
         }
         if cancelled || stopped {
-            captureState.setMode(.stopped)
-            readinessTask?.cancel()
-            readinessTask = nil
-            cancelTransportOnce()
-            await audioSource?.stop(flush: false)
+            await cleanupAfterFailedStart(finishEventsWith: nil)
             throw CancellationError()
         }
 
@@ -365,6 +361,9 @@ public final class RemoteDictationSession: DictationEngineSession {
 
     public func cancel() async {
         guard !cancelled else { return }
+        if stopped, stopTask == nil {
+            return
+        }
         cancelled = true
         stopped = true
         captureState.setMode(.stopped)
@@ -382,13 +381,13 @@ public final class RemoteDictationSession: DictationEngineSession {
         audioContinuation = nil
         pendingAudioStream = nil
 
-        if let source = audioSource {
-            await source.stop(flush: false)
-        }
+        // Cancel remote transport immediately before awaiting audio teardown.
+        cancelTransportOnce()
+
+        await stopAudioSourceOnce(flush: false)
         keptPCM.removeAll()
         keptAudio = nil
 
-        cancelTransportOnce()
         eventContinuation.finish()
         stopTask = nil
     }
@@ -407,9 +406,7 @@ public final class RemoteDictationSession: DictationEngineSession {
             failSession(error)
         }
 
-        if let source = audioSource {
-            await source.stop(flush: effectiveTerminalError == nil && !cancelled && recording)
-        }
+        await stopAudioSourceOnce(flush: effectiveTerminalError == nil && !cancelled && recording)
         captureStopped = true
         captureState.setMode(.stopped)
 
@@ -425,7 +422,10 @@ public final class RemoteDictationSession: DictationEngineSession {
         }
 
         if request.keepAudio {
-            keptAudio = keptPCM.snapshot()
+            let (chunks, totalBytes) = keptPCM.takeChunks()
+            let assembled = await RemoteKeptPCM.assemble(chunks: chunks, totalBytes: totalBytes)
+            guard !cancelled else { return }
+            keptAudio = assembled
         }
 
         var transportFinal: DictationTransportFinal?
@@ -550,7 +550,14 @@ public final class RemoteDictationSession: DictationEngineSession {
     }
 
     private func finishFromKeptPCM() async {
-        let kept = keptPCM.snapshot()
+        let kept: DictationKeptAudio
+        if let existing = keptAudio {
+            kept = existing
+        } else {
+            let (chunks, totalBytes) = keptPCM.takeChunks()
+            kept = await RemoteKeptPCM.assemble(chunks: chunks, totalBytes: totalBytes)
+            guard !cancelled else { return }
+        }
         var text = ""
         if let fallback, !kept.pcm16.isEmpty {
             let limit = fallbackTimeLimit(kept.pcm16.count / 2)
@@ -596,6 +603,49 @@ public final class RemoteDictationSession: DictationEngineSession {
             eventContinuation.finish()
         }
         stopTask = nil
+    }
+
+    private func cleanupAfterFailedStart(finishEventsWith error: Error?) async {
+        stopped = true
+        captureState.setMode(.stopped)
+        readinessTask?.cancel()
+        readinessTask = nil
+        audioDrainTask?.cancel()
+        audioDrainTask = nil
+        updatesListenTask?.cancel()
+        updatesListenTask = nil
+        audioContinuation?.finish()
+        audioContinuation = nil
+        pendingAudioStream = nil
+        cancelTransportOnce()
+        await stopAudioSourceOnce(flush: false)
+        keptPCM.removeAll()
+        if let error {
+            if terminalError == nil {
+                terminalError = error
+            }
+            eventContinuation.finish(throwing: error)
+        } else {
+            eventContinuation.finish()
+        }
+    }
+
+    private func stopAudioSourceOnce(flush: Bool) async {
+        if let existing = audioSourceStopTask {
+            await existing.value
+            return
+        }
+        guard !audioSourceStopped, let source = audioSource else {
+            audioSourceStopped = true
+            return
+        }
+        audioSourceStopped = true
+        let task = Task<Void, Never> { @MainActor in
+            await source.stop(flush: flush)
+        }
+        audioSourceStopTask = task
+        await task.value
+        audioSourceStopTask = nil
     }
 
     // MARK: - Audio Capture
@@ -1106,6 +1156,12 @@ final class RemoteKeptPCM: @unchecked Sendable {
         return totalSamples
     }
 
+    var retainedByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedBytes
+    }
+
     func append(_ pcm: Data) {
         guard !pcm.isEmpty else { return }
         lock.lock()
@@ -1130,18 +1186,31 @@ final class RemoteKeptPCM: @unchecked Sendable {
         }
     }
 
-    func snapshot() -> DictationKeptAudio {
+    /// Drains retained chunks once so callers assemble contiguous PCM at most once and
+    /// release the chunk list before running offline fallback.
+    func takeChunks() -> (chunks: [Data], totalBytes: Int) {
         lock.lock()
-        let copyChunks = chunks
-        let totalBytes = storedBytes
+        let taken = chunks
+        let bytes = storedBytes
+        chunks.removeAll(keepingCapacity: false)
+        storedBytes = 0
         lock.unlock()
+        return (taken, bytes)
+    }
 
-        var combined = Data()
-        combined.reserveCapacity(totalBytes)
-        for chunk in copyChunks {
-            combined.append(chunk)
+    /// Assembles drained chunks into contiguous PCM off the caller's actor.
+    nonisolated static func assemble(chunks: [Data], totalBytes: Int) async -> DictationKeptAudio {
+        guard totalBytes > 0 else {
+            return DictationKeptAudio(pcm16: Data(), sampleRate: sampleRate)
         }
-        return DictationKeptAudio(pcm16: combined, sampleRate: Self.sampleRate)
+        return await Task.detached(priority: .userInitiated) {
+            var combined = Data()
+            combined.reserveCapacity(totalBytes)
+            for chunk in chunks {
+                combined.append(chunk)
+            }
+            return DictationKeptAudio(pcm16: combined, sampleRate: sampleRate)
+        }.value
     }
 
     func removeAll() {

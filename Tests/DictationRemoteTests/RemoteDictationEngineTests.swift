@@ -177,6 +177,7 @@ private final class FakeAudioSource: DictationAudioSource {
     private var feed: (any DictationCaptureFeed)?
 
     var startGate: TestAsyncGate?
+    var stopGate: TestAsyncGate?
     var startError: Error?
     var initialSamples: Int
     var onStopFlush: (() -> Void)?
@@ -241,6 +242,9 @@ private final class FakeAudioSource: DictationAudioSource {
     func stop(flush: Bool) async {
         stopFlushFlags.append(flush)
         isRunning = false
+        if let stopGate {
+            try? await stopGate.wait()
+        }
         if flush {
             onStopFlush?()
             feed?.flush()
@@ -1953,6 +1957,167 @@ struct RemoteDictationEngineTests {
             #expect(transport.startCalls[0].language == "en")
             await session.stop()
         }
+    }
+
+    @Test("Cancel after completed stop is a no-op and preserves keptAudio and transport state")
+    func cancelAfterCompletedStopIsNoOp() async throws {
+        let transport = FakeDictationTransport(
+            onStop: { DictationTransportFinal(text: "done") }
+        )
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 1_600)
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-cancel-after-stop"),
+            audio: { source },
+            transport: { transport }
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US"), keepAudio: true),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+
+        _ = try await session.start()
+        #expect(await waitForCondition { transport.sentAudio.count == 1 })
+
+        await session.stop()
+        await collector.waitUntilFinished()
+
+        await session.cancel()
+
+        #expect(source.stopFlushFlags == [true], "cancel after completed stop must not stop audio source again")
+        #expect(transport.stopCalls == 1)
+        #expect(transport.cancelCalls == 0, "cancel after completed stop must not cancel finished transport")
+        #expect(session.keptAudio?.pcm16.count == 3_200, "cancel after completed stop must not wipe keptAudio")
+    }
+
+    @Test("Cancel during slow audio source stop cancels transport immediately and stops source once")
+    func cancelDuringSlowSourceStopCancelsTransportImmediatelyAndDeduplicatesSourceStop() async throws {
+        let stopGate = TestAsyncGate()
+        let transport = FakeDictationTransport()
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 800)
+        source.stopGate = stopGate
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-cancel-slow-source-stop"),
+            audio: { source },
+            transport: { transport }
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US")),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+
+        _ = try await session.start()
+        #expect(await waitForCondition { transport.sentAudio.count == 1 })
+
+        let stopTask = Task { @MainActor in await session.stop() }
+        #expect(await waitForCondition { source.stopFlushFlags.count == 1 })
+
+        let cancelTask = Task { @MainActor in await session.cancel() }
+        // transport.cancel() must fire before source.stop(...) finishes.
+        #expect(await waitForCondition { transport.cancelCalls == 1 })
+        #expect(source.stopFlushFlags.count == 1, "cancel must share in-flight source.stop instead of calling it twice")
+
+        await stopGate.release()
+        await stopTask.value
+        await cancelTask.value
+        await collector.waitUntilFinished()
+
+        #expect(source.stopFlushFlags == [true])
+        #expect(transport.cancelCalls == 1)
+        #expect(transport.stopCalls == 0)
+    }
+
+    @Test("Audio capture start failure closes events stream and cleans up tasks without hanging")
+    func startFailureClosesEventsAndCleansUp() async throws {
+        let readyGate = TestAsyncGate()
+        let transport = FakeDictationTransport(
+            onStart: { _, _ in
+                try await readyGate.wait()
+                return nil
+            }
+        )
+        let source = FakeAudioSource(sampleRate: 16_000, initialSamples: 0)
+        source.startError = DictationCaptureError.audioCaptureUnavailable
+        let engine = RemoteDictationEngine(
+            id: DictationEngineID(rawValue: "remote-start-capture-fail"),
+            audio: { source },
+            transport: { transport }
+        )
+        let session = try engine.makeSession(
+            DictationTakeRequest(locale: Locale(identifier: "en-US")),
+            preparation: DictationPreparation(),
+            clock: ManualDictationClock()
+        )
+        let collector = EventCollector(session.events)
+
+        await #expect(throws: DictationCaptureError.audioCaptureUnavailable) {
+            _ = try await session.start()
+        }
+        await collector.waitUntilFinished()
+
+        #expect(collector.error as? DictationCaptureError == .audioCaptureUnavailable)
+        #expect(source.stopFlushFlags == [false])
+        await session.cancel()
+        #expect(source.stopFlushFlags == [false])
+        await readyGate.release()
+    }
+
+    @Test("Reading levels after cancel or stop without start returns a finished stream without building audio source")
+    func levelsAfterCancelOrStopWithoutStartFinishesImmediately() async throws {
+        for useCancel in [true, false] {
+            var factoryCalls = 0
+            let engine = RemoteDictationEngine(
+                id: DictationEngineID(rawValue: "remote-levels-after-teardown"),
+                audio: {
+                    factoryCalls += 1
+                    return FakeAudioSource()
+                },
+                transport: { FakeDictationTransport() }
+            )
+            let session = try engine.makeSession(
+                DictationTakeRequest(locale: Locale(identifier: "en-US")),
+                preparation: DictationPreparation(),
+                clock: ManualDictationClock()
+            )
+            if useCancel {
+                await session.cancel()
+            } else {
+                await session.stop()
+            }
+
+            var frames: [DictationLevelFrame] = []
+            for await frame in session.levels {
+                frames.append(frame)
+            }
+            #expect(frames.isEmpty)
+            #expect(factoryCalls == 0, "levels after teardown must not construct a fresh audio source")
+        }
+    }
+
+    @Test("RemoteKeptPCM drains retained chunks once while preserving sampleCount")
+    func keptPCMDrainsOnceAndPreservesSampleCount() async {
+        let kept = RemoteKeptPCM(retainBytes: true)
+        kept.append(Data([1, 2, 3, 4]))
+        kept.append(Data([5, 6]))
+
+        #expect(kept.sampleCount == 3)
+        #expect(kept.retainedByteCount == 6)
+
+        let (chunks, totalBytes) = kept.takeChunks()
+        #expect(totalBytes == 6)
+        #expect(kept.retainedByteCount == 0, "takeChunks must release internal chunk storage immediately")
+        #expect(kept.sampleCount == 3, "sampleCount remains available for stop-deadline sizing")
+
+        let assembled = await RemoteKeptPCM.assemble(chunks: chunks, totalBytes: totalBytes)
+        #expect(assembled.sampleRate == 16_000)
+        #expect(assembled.pcm16 == Data([1, 2, 3, 4, 5, 6]))
+
+        let (secondChunks, secondBytes) = kept.takeChunks()
+        #expect(secondChunks.isEmpty)
+        #expect(secondBytes == 0)
     }
 
     // MARK: - DictationFileSource & Format Conversion
