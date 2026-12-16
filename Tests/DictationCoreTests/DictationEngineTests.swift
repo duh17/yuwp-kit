@@ -46,4 +46,30 @@ struct DictationEngineTests {
         #expect(request.keepAudio)
         #expect(request.finalPass == .wholeTake)
     }
+
+    @Test @MainActor func sessionFinalWordsIsReadableThroughProtocolExistential() {
+        final class StubSession: DictationEngineSession {
+            let events = AsyncThrowingStream<DictationEvent, Error> { $0.finish() }
+            let levels = AsyncStream<DictationLevelFrame> { $0.finish() }
+            let metrics: DictationEngineMetrics? = nil
+            let finalPassReport = DictationFinalPassReport()
+            let keptAudio: DictationKeptAudio? = nil
+            let finalWords: [DictationWord]?
+
+            init(finalWords: [DictationWord]?) {
+                self.finalWords = finalWords
+            }
+
+            func start() async throws -> DictationStartTimings { DictationStartTimings() }
+            func rebuildCapture() async throws {}
+            func stop() async {}
+            func cancel() async {}
+        }
+
+        let words = [DictationWord(word: "hello", start: 0.1, end: 0.35)]
+        let populated: any DictationEngineSession = StubSession(finalWords: words)
+        let empty: any DictationEngineSession = StubSession(finalWords: nil)
+        #expect(populated.finalWords == words)
+        #expect(empty.finalWords == nil)
+    }
 }

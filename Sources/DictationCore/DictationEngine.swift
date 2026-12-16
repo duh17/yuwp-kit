@@ -264,7 +264,3 @@ public protocol DictationEngineSession: AnyObject {
     func stop() async
     func cancel() async
 }
-
-public extension DictationEngineSession {
-    var finalWords: [DictationWord]? { nil }
-}
