@@ -160,6 +160,9 @@ public final class DictationMicrophone: DictationAudioSource {
                 routeChangedSinceWaitBegan: info.routeChangedSinceWaitBegan()
             )
         }
+        let routeMetadata: () -> [String: String] = { [weak self] in
+            self?.session?.routeMetadata() ?? [:]
+        }
         let timings = try await Self.startWithFirstAudio(
             start: {
                 hasAudio = false
@@ -176,6 +179,7 @@ public final class DictationMicrophone: DictationAudioSource {
             isCancelled: isCancelled,
             waitForPreferredRoute: waitForPreferredRoute,
             hfpRoute: route,
+            routeMetadata: routeMetadata,
             sleep: sleep ?? { [weak self] in
                 guard let self else { return }
                 try await self.waitForAudio(upTo: $0)
@@ -310,6 +314,7 @@ extension DictationMicrophone {
         isCancelled: () -> Bool,
         waitForPreferredRoute: Bool = false,
         hfpRoute: () -> DictationPreferredRoute = { .notPreferred },
+        routeMetadata: () -> [String: String] = { [:] },
         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         now: () -> ContinuousClock.Instant = { .now },
         log: (@Sendable (DictationAudioLogLevel, String, [String: String]) -> Void)? = nil
@@ -388,14 +393,14 @@ extension DictationMicrophone {
                     // Route left the headset: no audio will arrive, so end the
                     // attempt now instead of polling out the full window.
                     if startedOnHeadset, hfpRoute() != .active {
-                        var metadata = Self.preferredInputMetadata()
+                        var metadata = routeMetadata()
                         metadata["cause"] = "route_left_headset"
                         log?(.warning, "Ending capture attempt: route left the headset", metadata)
                         break
                     }
                     try await sleep(Self.firstAudioPollInterval)
                 }
-                throw VoiceInputError.audioCaptureUnavailable
+                throw DictationCaptureError.audioCaptureUnavailable
             } catch {
                 let wasRunning = isRunning()
                 stop()
@@ -418,14 +423,14 @@ extension DictationMicrophone {
                     routeSettled = now()
                     routeSettleMs = max(0, elapsedMs(totalStart, until: routeSettled))
                     firstAttemptEngineStartMs = nil
-                    log?(.info, "Headset route arrived; restarting capture on it", Self.preferredInputMetadata())
+                    log?(.info, "Headset route arrived; restarting capture on it", routeMetadata())
                     continue
                 }
                 guard attempt == 0 else { throw error }
                 attempt += 1
             }
         }
-        throw VoiceInputError.audioCaptureUnavailable
+        throw DictationCaptureError.audioCaptureUnavailable
     }
 }
 
@@ -707,6 +712,8 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
     private let queryHearsReadyHaptic: @Sendable () -> Bool
     private let engine: AVAudioEngine
     private let feed: any DictationCaptureFeed
+    private let captureMetadata: (AVAudioEngine) -> [String: String]
+    private let micToken: (any Sendable)?
     private let queue: DictationInputQueue
     private let levelContinuation: AsyncStream<DictationLevelFrame>.Continuation
     private let startSteps: StartSteps
@@ -716,7 +723,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
 
     var isRunning: Bool { engine.isRunning }
     var metadata: [String: String] {
-        var metadata = DictationMicrophone.captureMetadata(engine: engine)
+        var metadata = captureMetadata(engine)
         metadata.merge(startSteps.metadata) { _, new in new }
         if let captured = queue.firstCaptureHostTime, let delivered = firstDelivery.hostTime {
             metadata["first_capture_ms"] = Self.ms(from: startSteps.startedAt, to: captured)
@@ -766,6 +773,8 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
     private init(
         engine: AVAudioEngine,
         feed: any DictationCaptureFeed,
+        captureMetadata: @escaping (AVAudioEngine) -> [String: String],
+        micToken: (any Sendable)?,
         queue: DictationInputQueue,
         audioLevels: AsyncStream<DictationLevelFrame>,
         levelContinuation: AsyncStream<DictationLevelFrame>.Continuation,
@@ -776,6 +785,8 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
     ) {
         self.engine = engine
         self.feed = feed
+        self.captureMetadata = captureMetadata
+        self.micToken = micToken
         self.queue = queue
         self.audioLevels = audioLevels
         self.levelContinuation = levelContinuation
@@ -845,7 +856,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
             steps.startMs = endStep()
             steps.startedAt = mach_absolute_time()
         } catch {
-            var metadata = DictationMicrophone.captureMetadata(engine: engine)
+            var metadata = captureMetadata(engine)
             metadata["error_domain"] = (error as NSError).domain
             metadata["error_code"] = String((error as NSError).code)
             hooks.log?(.error, "Dictation audio engine start failed", metadata)
@@ -854,10 +865,12 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
             levelContinuation.finish()
             throw error
         }
-        hooks.onMicOpened?()
+        let micToken = hooks.onMicOpened?()
         return LiveMicrophoneCapture(
             engine: engine,
             feed: feed,
+            captureMetadata: captureMetadata,
+            micToken: micToken,
             queue: queue,
             audioLevels: levelStream,
             levelContinuation: levelContinuation,
@@ -872,7 +885,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
         guard !stopped else { return }
         stopped = true
         engine.stop()
-        hooks.onMicClosed?()
+        hooks.onMicClosed?(micToken)
         // The engine no longer calls the sink: what the queue holds goes to the feed, then
         // the converter's tail.
         queue.finish(drain: flush)
@@ -885,7 +898,7 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
     deinit {
         if !stopped {
             engine.stop()
-            hooks.onMicClosed?()
+            hooks.onMicClosed?(micToken)
             queue.finish(drain: false)
         }
         levelContinuation.finish()

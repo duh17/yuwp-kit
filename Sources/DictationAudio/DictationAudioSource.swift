@@ -64,13 +64,26 @@ public protocol DictationAudioSession: AnyObject, Sendable {
     func prepareForCapture(_ format: DictationCaptureFormat) async throws -> DictationRouteInfo
     func captureEnded()
     var interruptions: AsyncStream<DictationInterruption> { get }
+    /// Port types and formats of the app's audio session, for capture diagnostics.
+    nonisolated func routeMetadata() -> [String: String]
+    /// Diagnostics for a capture engine: its input format and state, plus the session's route.
+    nonisolated func captureMetadata(_ engine: AVAudioEngine) -> [String: String]
+}
+
+public extension DictationAudioSession {
+    nonisolated func routeMetadata() -> [String: String] { [:] }
+    nonisolated func captureMetadata(_ engine: AVAudioEngine) -> [String: String] {
+        DictationMicrophone.engineMetadata(engine: engine).merging(routeMetadata()) { _, new in new }
+    }
 }
 
 /// A mic or a file. The session that owns it calls these; one fresh source per take.
 @MainActor
 public protocol DictationAudioSource: AnyObject {
+    /// Builds the feed for one capture attempt from its native input format. A rebuild gets
+    /// a fresh feed, so a stalled old engine never shares a converter with the new one.
     func start(
-        feeding feed: any DictationCaptureFeed,
+        feeding makeFeed: @escaping @MainActor (AVAudioFormat) throws -> any DictationCaptureFeed,
         format: DictationCaptureFormat
     ) async throws -> DictationStartTimings
     func rebuild() async throws
@@ -93,13 +106,14 @@ public typealias DictationAudioSourceFactory = @MainActor @Sendable () -> any Di
 
 /// App hooks for capture diagnostics and lifecycle telemetry; all are optional.
 public struct DictationAudioHooks: Sendable {
-    public var onMicOpened: (@Sendable () -> Void)?
-    public var onMicClosed: (@Sendable () -> Void)?
+    /// Returns this engine's token, passed back to `onMicClosed` when that engine closes.
+    public var onMicOpened: (@Sendable () -> (any Sendable)?)?
+    public var onMicClosed: (@Sendable ((any Sendable)?) -> Void)?
     public var log: (@Sendable (DictationAudioLogLevel, String, [String: String]) -> Void)?
 
     public init(
-        onMicOpened: (@Sendable () -> Void)? = nil,
-        onMicClosed: (@Sendable () -> Void)? = nil,
+        onMicOpened: (@Sendable () -> (any Sendable)?)? = nil,
+        onMicClosed: (@Sendable ((any Sendable)?) -> Void)? = nil,
         log: (@Sendable (DictationAudioLogLevel, String, [String: String]) -> Void)? = nil
     ) {
         self.onMicOpened = onMicOpened
