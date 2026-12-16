@@ -95,11 +95,17 @@ public protocol CohereLiveEngine: Actor {
         scoring: Bool,
         suppressing: CohereSuppressedScripts
     ) async throws -> CohereWindowResult
+
+    /// Asks the GPU to keep the engine's weights resident while it expects to be used soon;
+    /// cheap and safe to call often, from any thread. The live session calls it each step.
+    nonisolated func refreshResidency()
 }
 
 public extension CohereLiveEngine {
     nonisolated var liveExecutorQueue: DispatchSerialQueue? { nil }
     nonisolated var liveWordTimer: (any CohereLiveWordTiming)? { nil }
+    /// An engine without GPU weights has nothing to keep resident.
+    nonisolated func refreshResidency() {}
 
     /// One batch pass that may write any script: the final pass.
     func transcribe(samples: [Float], language: String?, mode: String) async throws -> String {
@@ -690,6 +696,9 @@ public actor CohereLiveSession {
         guard pausePassReady || (pendingSamples >= stepSamples && pendingSamples >= 1_600) else {
             return nil
         }
+        // Silent steps too: a take's next decode or final pass after a quiet stretch
+        // finds the weights still in GPU memory.
+        engine.refreshResidency()
         let coalesced = max(0, ((pendingSamples - backlogPendingSamples) / stepSamples) - 1)
         stepsCoalesced += coalesced
         // Keep the part of a step this one did not use, so 100 ms or 128 ms tap buffers

@@ -23,6 +23,7 @@ public actor CohereEngine: CohereLiveEngine {
         let tokenizer: CohereTokenizer
         let weightStore: CohereWeightStore
         let commandQueue: MTLCommandQueue
+        let residencySet: MTLResidencySet
         let encoderRunner: CohereEncoderRunner
         let decoderRunner: CohereDecoderRunner
         let wordTimer: CohereWordTimer?
@@ -59,6 +60,8 @@ public actor CohereEngine: CohereLiveEngine {
     private let frontEnd = CohereAudioFrontEnd()
     private let weightStore: CohereWeightStore
     private let commandQueue: MTLCommandQueue
+    /// The weight buffers, attached to `commandQueue`. `MTLResidencySet` is thread-safe.
+    nonisolated(unsafe) private let residencySet: MTLResidencySet
     private let encoderRunner: CohereEncoderRunner
     private let decoderRunner: CohereDecoderRunner
 
@@ -91,9 +94,25 @@ public actor CohereEngine: CohereLiveEngine {
         self.tokenizer = loaded.tokenizer
         self.weightStore = loaded.weightStore
         self.commandQueue = loaded.commandQueue
+        self.residencySet = loaded.residencySet
         self.encoderRunner = loaded.encoderRunner
         self.decoderRunner = loaded.decoderRunner
         self.wordTimer = loaded.wordTimer
+    }
+
+    deinit {
+        commandQueue.removeResidencySet(residencySet)
+        residencySet.endResidency()
+    }
+
+    /// Asks Metal to keep the weights in GPU memory. The system drops an idle engine's
+    /// weights from GPU residency after a few seconds, and the next pass's first command
+    /// buffer then waits for them. Call this while you expect to use the engine soon: on each
+    /// audio feed or live step, or when a take starts. It is cheap (about 10 µs) and safe to
+    /// call often, from any thread. The engine runs no timer of its own, so the weights may
+    /// still drop while nobody calls it.
+    nonisolated public func refreshResidency() {
+        residencySet.requestResidency()
     }
 
     private static func loadComponents(modelDirectory: URL, metallibURL: URL) throws -> LoadedComponents {
@@ -128,6 +147,14 @@ public actor CohereEngine: CohereLiveEngine {
         }
 
         let store = try CohereWeightStore(directory: modelDirectory, manifest: manifest, device: device)
+        let residencyDescriptor = MTLResidencySetDescriptor()
+        residencyDescriptor.label = "CohereKit weights"
+        residencyDescriptor.initialCapacity = store.buffers.count
+        let residencySet = try device.makeResidencySet(descriptor: residencyDescriptor)
+        residencySet.addAllocations(store.buffers)
+        residencySet.commit()
+        residencySet.requestResidency()
+        queue.addResidencySet(residencySet)
         let encoder = try CohereEncoderRunner(config: config, store: store, device: device, library: library)
         let decoder = try CohereDecoderRunner(
             config: config.decoder,
@@ -167,6 +194,7 @@ public actor CohereEngine: CohereLiveEngine {
             tokenizer: tokenizer,
             weightStore: store,
             commandQueue: queue,
+            residencySet: residencySet,
             encoderRunner: encoder,
             decoderRunner: decoder,
             wordTimer: timer
