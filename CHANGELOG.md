@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - Adds dictionary biasing to `CohereKit`: `CohereBias(phrases:weight:budget:firstTokenCap:cooldown:)`
   builds a prefix tree from up to 100 phrases (8192 UTF-8 bytes) in the main tokenizer's
