@@ -14,6 +14,7 @@ private actor FakeLiveEngine: CohereLiveEngine {
         let captureActivations: Bool
         let scoring: Bool
         let suppressing: CohereSuppressedScripts
+        let bias: CohereBias?
         let firstSample: Float?
     }
 
@@ -21,7 +22,7 @@ private actor FakeLiveEngine: CohereLiveEngine {
     var batchResult: Result<String, Error>
     var batchHandler: (@Sendable (Int, [Float]) async throws -> String)?
     private(set) var windowCalls: [WindowCall] = []
-    private(set) var batchCalls: [(sampleCount: Int, language: String?, mode: String, suppressing: CohereSuppressedScripts)] = []
+    private(set) var batchCalls: [(sampleCount: Int, language: String?, mode: String, suppressing: CohereSuppressedScripts, bias: CohereBias?)] = []
 
     init(
         batchResult: Result<String, Error> = .success("final batch text"),
@@ -37,10 +38,11 @@ private actor FakeLiveEngine: CohereLiveEngine {
         samples: [Float],
         language: String?,
         mode: String,
-        suppressing: CohereSuppressedScripts
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
     ) async throws -> String {
         let index = batchCalls.count
-        batchCalls.append((samples.count, language, mode, suppressing))
+        batchCalls.append((samples.count, language, mode, suppressing, bias))
         if let batchHandler { return try await batchHandler(index, samples) }
         return try batchResult.get()
     }
@@ -53,7 +55,8 @@ private actor FakeLiveEngine: CohereLiveEngine {
         stopOnRepetition: Bool,
         captureActivations: Bool,
         scoring: Bool,
-        suppressing: CohereSuppressedScripts
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
     ) async throws -> CohereWindowResult {
         let index = windowCalls.count
         windowCalls.append(
@@ -65,6 +68,7 @@ private actor FakeLiveEngine: CohereLiveEngine {
                 captureActivations: captureActivations,
                 scoring: scoring,
                 suppressing: suppressing,
+                bias: bias,
                 firstSample: samples.first
             )
         )

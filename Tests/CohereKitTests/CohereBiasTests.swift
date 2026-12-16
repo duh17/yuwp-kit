@@ -235,10 +235,10 @@ struct CohereBiasTests {
 
         var stepper = CohereBiasStepper(tree: tree)
 
-        // Step 0 (prefill): root children 10 (1.0), 11 (1.0), plus EOS (1.0).
+        // Step 0 (prefill): root children 10 (1.0), 11 (1.0); no EOS at the root
+        // without an active partial match.
         let s0 = stepper.step(chosenToken: nil)
         #expect(s0 == [
-            CohereBiasEntryGPU(token: 3, bonus: 1.0),
             CohereBiasEntryGPU(token: 10, bonus: 1.0),
             CohereBiasEntryGPU(token: 11, bonus: 1.0),
         ])
@@ -256,10 +256,10 @@ struct CohereBiasTests {
             CohereBiasEntryGPU(token: 40, bonus: 4.0),
         ])
 
-        // Step 2: retreat by choosing unrelated token 99 -> active set empties, back to root bonuses.
+        // Step 2: retreat by choosing unrelated token 99 -> active set empties, back to root
+        // bonuses; EOS is unbonused again.
         let s2 = stepper.step(chosenToken: 99)
         #expect(s2 == [
-            CohereBiasEntryGPU(token: 3, bonus: 1.0),
             CohereBiasEntryGPU(token: 10, bonus: 1.0),
             CohereBiasEntryGPU(token: 11, bonus: 1.0),
         ])
@@ -274,7 +274,6 @@ struct CohereBiasTests {
         // while phrase 1 (starting with shared token 10) stays active!
         let s5 = stepper.step(chosenToken: 30) // step = 5, phrase 0 cooldown_until = 8
         #expect(s5 == [
-            CohereBiasEntryGPU(token: 3, bonus: 1.0),
             CohereBiasEntryGPU(token: 10, bonus: 1.0),
         ])
 
@@ -282,16 +281,18 @@ struct CohereBiasTests {
         let s6 = stepper.step(chosenToken: 10)
         #expect(s6.first(where: { $0.token == 20 }) == nil)
         #expect(s6.first(where: { $0.token == 40 })?.bonus == 4.0)
+        // With an active partial match (node 10), EOS gets the best active-child bonus.
+        #expect(s6.first(where: { $0.token == UInt32(eos) })?.bonus == 4.0)
 
         // Step 7: choose 40 -> completes phrase 1 (cooldown_until = 10). Now BOTH phrases are on cooldown!
         // With no active phrases, bias list is empty (EOS is not boosted either).
         let s7 = stepper.step(chosenToken: 40)
         #expect(s7.isEmpty)
 
-        // Step 8: phrase 0's cooldown (until 8) expires! Both spellings 10 and 11 return.
+        // Step 8: phrase 0's cooldown (until 8) expires! Both spellings 10 and 11 return,
+        // still without a root-level EOS bonus.
         let s8 = stepper.step(chosenToken: 99)
         #expect(s8 == [
-            CohereBiasEntryGPU(token: 3, bonus: 1.0),
             CohereBiasEntryGPU(token: 10, bonus: 1.0),
             CohereBiasEntryGPU(token: 11, bonus: 1.0),
         ])
@@ -304,6 +305,32 @@ struct CohereBiasTests {
         // Phrase 0 is now on cooldown (11 gone, 20 gone), while phrase 1 (step 10 -> 40) stays active!
         #expect(afterAbandon.first(where: { $0.token == 11 }) == nil)
         #expect(afterAbandon.first(where: { $0.token == 20 }) == nil)
+    }
+
+    @Test func eosBonusComesOnlyFromActivePartialMatchChildren() {
+        let eos = 3
+        let bias = CohereBias(phrases: ["Term"], weight: 2.0, budget: 2.0, firstTokenCap: 0.5, cooldown: 0)
+        let tree = CohereBiasTree.buildFromTokenSequences(
+            phraseSequences: [(utf8Bytes: 6, spellings: [[10, 20, 30]])],
+            bias: bias,
+            eosTokenID: eos
+        )
+        var stepper = CohereBiasStepper(tree: tree)
+
+        // At the root with no partial match, EOS gets no bonus.
+        let root = stepper.step(chosenToken: nil)
+        #expect(root.contains(where: { $0.token == UInt32(eos) }) == false)
+        #expect(root.map(\.token) == [10])
+
+        // A partial match offers EOS the maximum bonus among active children only.
+        let deep = stepper.step(chosenToken: 10)
+        let bestActive = deep.filter { $0.token != UInt32(eos) }.map(\.bonus).max() ?? 0
+        #expect(bestActive > 0)
+        #expect(deep.first(where: { $0.token == UInt32(eos) })?.bonus == bestActive)
+
+        // Back at the root after abandoning the match, EOS is unbonused again.
+        let back = stepper.step(chosenToken: 99)
+        #expect(back.contains(where: { $0.token == UInt32(eos) }) == false)
     }
 
     @Test func terminalNodeLocksInBonusSoPrefixExtensionOnlyAddsRemainingDelta() {
@@ -379,22 +406,24 @@ struct CohereBiasTests {
         let normWBF16 = [UInt16](repeating: CohereBFloat16.fromFloat(1.0), count: hiddenSize)
         let expectedInv = 1.0 / sqrt(xValue * xValue + eps) // ~0.5
 
-        func makeWeightBuffers(targetLogits: [Float]) -> (wq: MTLBuffer, scales: MTLBuffer, exactUnbiasedLogits: [Float]) {
+        func makeWeightBuffers(targetLogits: [Float]) -> (wq: MTLBuffer, scales: MTLBuffer, rawAcc: [Float], exactUnbiasedLogits: [Float]) {
             // Each row has all int8 weights = 1, dot with (x * norm_w) = hiddenSize * xValue = 2048.
-            // Row scale = targetLogit / (hiddenSize * xValue * expectedInv) = targetLogit / hiddenSize.
+            // Row scale = targetLogit / hiddenSize, so acc = hiddenSize * xValue * scale.
             let wqBytes = [Int8](repeating: 1, count: vocabSize * hiddenSize)
             var scales = [Float](repeating: 0, count: vocabSize)
+            var rawAcc = [Float](repeating: 0, count: vocabSize)
             var exactLogits = [Float](repeating: 0, count: vocabSize)
             for r in 0 ..< vocabSize {
                 let scale = targetLogits[r] / Float(hiddenSize)
                 scales[r] = scale
                 let acc = Float(hiddenSize) * xValue * scale
+                rawAcc[r] = acc
                 let rounded = CohereBFloat16.toFloat(CohereBFloat16.fromFloat(acc))
                 exactLogits[r] = rounded * expectedInv
             }
             let wBuf = device.makeBuffer(bytes: wqBytes, length: wqBytes.count, options: .storageModeShared)!
             let sBuf = device.makeBuffer(bytes: scales, length: scales.count * 4, options: .storageModeShared)!
-            return (wBuf, sBuf, exactLogits)
+            return (wBuf, sBuf, rawAcc, exactLogits)
         }
 
         // Phrase 0: [10, 20, 30] (4+ bytes, w=2, B=2 -> cum [1.0, 2.5, 4.0], cooldown=2)
@@ -456,6 +485,7 @@ struct CohereBiasTests {
             length: scoreGroups * MemoryLayout<SIMD4<Float>>.stride,
             options: .storageModeShared
         )!
+        let unbiasedBuf = device.makeBuffer(length: vocabSize * 4, options: .storageModeShared)!
 
         for scoring in [false, true] {
             memset(stateBuf.contents(), 0, CohereBiasTree.gpuStateBytes)
@@ -463,24 +493,26 @@ struct CohereBiasTests {
             var cpuStepper = CohereBiasStepper(tree: tree)
             var gpuTokens: [Int] = []
             var cpuTokens: [Int] = []
+            var gpuLogProbs: [Float] = []
+            var cpuUnbiasedLogProbs: [Float] = []
 
             for step in 0 ..< stepTargets.count {
                 var targets = stepTargets[step]
                 targets[50] = 20.0 // suppressed row with huge logit
-                let (wBuf, sBuf, exactUnbiased) = makeWeightBuffers(targetLogits: targets)
+                let (wBuf, sBuf, rawAcc, _) = makeWeightBuffers(targetLogits: targets)
 
-                // CPU reference step
+                // CPU reference step: bias added in accumulator units before one bf16 rounding.
                 let cpuEntries = cpuStepper.step(chosenToken: step == 0 ? nil : cpuTokens.last)
-                var cpuBiased = exactUnbiased
-                for entry in cpuEntries {
-                    cpuBiased[Int(entry.token)] += entry.bonus
-                }
                 var bestToken = -1
                 var bestScore: Float = -.infinity
                 for r in 0 ..< vocabSize where suppressedBytes[r] == 0 {
-                    let rounded = CohereBFloat16.toFloat(CohereBFloat16.fromFloat(cpuBiased[r]))
-                    if rounded > bestScore {
-                        bestScore = rounded
+                    var accValue = rawAcc[r]
+                    if let entry = cpuEntries.first(where: { Int($0.token) == r }), entry.bonus != 0 {
+                        accValue += entry.bonus / expectedInv
+                    }
+                    let ranked = CohereBFloat16.toFloat(CohereBFloat16.fromFloat(accValue))
+                    if ranked > bestScore {
+                        bestScore = ranked
                         bestToken = r
                     }
                 }
@@ -523,6 +555,7 @@ struct CohereBiasTests {
                 enc.setBuffer(suppressedBuf, offset: 0, index: 6)
                 enc.setBuffer(headerBuf, offset: 0, index: 7)
                 enc.setBuffer(entriesBuf, offset: 0, index: 8)
+                enc.setBuffer(unbiasedBuf, offset: 0, index: 9)
                 enc.dispatchThreadgroups(
                     MTLSize(width: scoreGroups, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 8 * 32, height: 1, depth: 1)
@@ -544,10 +577,9 @@ struct CohereBiasTests {
                 gpuTokens.append(chosenToken)
                 #expect(chosenToken == bestToken)
 
-                // Verify scored log-prob matches CPU log-softmax over biased logits!
+                // Scored log-prob must be the unbiased log-softmax of the same chosen token,
+                // even though the biased argmax picked it.
                 if scoring {
-                    let ordered = packed >> 16
-                    let bits = (ordered & 0x8000) != 0 ? ordered & 0x7FFF : ~ordered & 0xFFFF
                     let partials = scorePartialsBuf.contents().assumingMemoryBound(to: SIMD4<Float>.self)
                     var maximum = -Float.infinity
                     var factor: Float = 0
@@ -559,17 +591,32 @@ struct CohereBiasTests {
                     for g in 0 ..< scoreGroups where partials[g].x > -Float.infinity {
                         sum += partials[g].y * exp(partials[g].x - maximum)
                     }
-                    let gpuLogProb = Float(bitPattern: bits << 16) * factor - (maximum + log(sum))
+                    let chosenUnbiasedLogit = unbiasedBuf.contents().assumingMemoryBound(to: Float.self)[chosenToken]
+                    let gpuLogProb = chosenUnbiasedLogit - (maximum + log(sum))
 
+                    var cpuUnbiased = [Float](repeating: -Float.infinity, count: vocabSize)
+                    var cpuMax = -Float.infinity
+                    for r in 0 ..< vocabSize where suppressedBytes[r] == 0 {
+                        let rounded = CohereBFloat16.toFloat(CohereBFloat16.fromFloat(rawAcc[r])) * factor
+                        cpuUnbiased[r] = rounded
+                        cpuMax = max(cpuMax, rounded)
+                    }
                     var cpuSum: Float = 0
                     for r in 0 ..< vocabSize where suppressedBytes[r] == 0 {
-                        let rounded = CohereBFloat16.toFloat(CohereBFloat16.fromFloat(cpuBiased[r]))
-                        cpuSum += exp(rounded - bestScore)
+                        cpuSum += exp(cpuUnbiased[r] - cpuMax)
                     }
-                    let cpuLogProb = bestScore - (bestScore + log(cpuSum))
+                    let cpuLogProb = cpuUnbiased[chosenToken] - (cpuMax + log(cpuSum))
                     #expect(gpuLogProb <= 0.001)
-                    #expect(abs(gpuLogProb - cpuLogProb) < 1e-3)
+                    #expect(abs(gpuLogProb - cpuLogProb) < 1e-4)
+                    gpuLogProbs.append(gpuLogProb)
+                    cpuUnbiasedLogProbs.append(cpuLogProb)
                 }
+            }
+
+            if scoring {
+                let gpuMean = gpuLogProbs.reduce(0, +) / Float(gpuLogProbs.count)
+                let cpuMean = cpuUnbiasedLogProbs.reduce(0, +) / Float(cpuUnbiasedLogProbs.count)
+                #expect(abs(gpuMean - cpuMean) < 1e-4)
             }
 
             // Expected token trajectory proves biasing, cooldown, retreat, and EOS protection!
@@ -584,7 +631,7 @@ struct CohereBiasTests {
         #expect(CohereBiasTree.build(bias: zeroBias, tokenizer: tokenizer, eosTokenID: eos).isEmpty)
 
         // Compare plain argmax (FC_BIAS = false) vs biased argmax with an empty bias list (count = 0).
-        let (wBuf, sBuf, _) = makeWeightBuffers(targetLogits: stepTargets[0])
+        let (wBuf, sBuf, _, _) = makeWeightBuffers(targetLogits: stepTargets[0])
         let outPlain = device.makeBuffer(length: 256, options: .storageModeShared)!
         let outZeroBias = device.makeBuffer(length: 256, options: .storageModeShared)!
         memset(outPlain.contents(), 0, 256)
@@ -616,6 +663,7 @@ struct CohereBiasTests {
         enc.setBuffer(suppressedBuf, offset: 0, index: 6)
         enc.setBuffer(headerBuf, offset: 0, index: 7)
         enc.setBuffer(entriesBuf, offset: 0, index: 8)
+        enc.setBuffer(unbiasedBuf, offset: 0, index: 9)
         enc.dispatchThreadgroups(
             MTLSize(width: scoreGroups, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 8 * 32, height: 1, depth: 1)
@@ -628,6 +676,187 @@ struct CohereBiasTests {
         let zeroBiasToken = Int(0xFFFF - (outZeroBias.contents().load(as: UInt32.self) & 0xFFFF))
         #expect(plainToken == 15)
         #expect(zeroBiasToken == plainToken)
+    }
+
+    @available(macOS 26, iOS 26, *)
+    @Test func gpuBiasedArgmaxSingleRoundParityWithNonPowerOfTwoInvAndUnbiasedScoring() throws {
+        guard CohereDeviceSupport.current().metal4 else { return }
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let library = try device.makeLibrary(URL: try CohereKit.metallibURL())
+
+        let hiddenSize = 1024
+        let vocabSize = 64
+        let eps: Float = 2.44140625e-10
+        // 1 / sqrt(9 + eps) is ~1/3, not representable as a power of two.
+        let xValue: Float = 3.0
+        let expectedInv = 1.0 / sqrt(xValue * xValue + eps)
+
+        func makePSO(scoring: Bool, biased: Bool) throws -> MTLComputePipelineState {
+            let cv = MTLFunctionConstantValues()
+            var k = Int32(hiddenSize)
+            var n = Int32(vocabSize)
+            var e = eps
+            cv.setConstantValue(&k, type: .int, index: 0)
+            cv.setConstantValue(&n, type: .int, index: 1)
+            cv.setConstantValue(&e, type: .float, index: 8)
+            if scoring {
+                var s = true
+                cv.setConstantValue(&s, type: .bool, index: 10)
+            }
+            if biased {
+                var b = true
+                cv.setConstantValue(&b, type: .bool, index: 11)
+            }
+            let fn = try library.makeFunction(name: "cohere_dec_norm_matvec_argmax_q8", constantValues: cv)
+            return try device.makeComputePipelineState(function: fn)
+        }
+
+        let plainPSO = try makePSO(scoring: false, biased: false)
+        let biasedPSO = try makePSO(scoring: false, biased: true)
+        let biasedScorePSO = try makePSO(scoring: true, biased: true)
+
+        // Rows 20 and 21 sit one bf16 step apart before the RMS scale: the old double
+        // rounding (bf16(bf16(acc) * inv)) tied them and picked the lower id 20; single
+        // rounding before the scale keeps the plain order and picks 21.
+        var targetLogits = [Float](repeating: -2.0, count: vocabSize)
+        targetLogits[20] = 0.5026041865348816
+        targetLogits[21] = 0.5052083134651184
+        let wqBytes = [Int8](repeating: 1, count: vocabSize * hiddenSize)
+        var scales = [Float](repeating: 0, count: vocabSize)
+        var rawAcc = [Float](repeating: 0, count: vocabSize)
+        for r in 0 ..< vocabSize {
+            scales[r] = targetLogits[r] / Float(hiddenSize)
+            rawAcc[r] = Float(hiddenSize) * xValue * scales[r]
+        }
+        let wBuf = device.makeBuffer(bytes: wqBytes, length: wqBytes.count, options: .storageModeShared)!
+        let sBuf = device.makeBuffer(bytes: scales, length: scales.count * 4, options: .storageModeShared)!
+        let xBF16 = [UInt16](repeating: CohereBFloat16.fromFloat(xValue), count: hiddenSize)
+        let normWBF16 = [UInt16](repeating: CohereBFloat16.fromFloat(1.0), count: hiddenSize)
+        let xBuf = device.makeBuffer(bytes: xBF16, length: xBF16.count * 2, options: .storageModeShared)!
+        let normWBuf = device.makeBuffer(bytes: normWBF16, length: normWBF16.count * 2, options: .storageModeShared)!
+        let suppressedBuf = device.makeBuffer(length: vocabSize, options: .storageModeShared)!
+        memset(suppressedBuf.contents(), 0, vocabSize)
+
+        let headerBuf = device.makeBuffer(length: 256, options: .storageModeShared)!
+        let entriesBuf = device.makeBuffer(
+            length: CohereBiasTree.maxBiasEntries * MemoryLayout<CohereBiasEntryGPU>.stride,
+            options: .storageModeShared
+        )!
+        let unbiasedBuf = device.makeBuffer(length: vocabSize * 4, options: .storageModeShared)!
+        let scoreGroups = vocabSize / 8
+        let scorePartialsBuf = device.makeBuffer(
+            length: scoreGroups * MemoryLayout<SIMD4<Float>>.stride,
+            options: .storageModeShared
+        )!
+
+        func setSingleEntry(token: UInt32, bonus: Float) {
+            headerBuf.contents().storeBytes(of: CohereBiasListHeaderGPU(count: 1), as: CohereBiasListHeaderGPU.self)
+            let ptr = entriesBuf.contents().assumingMemoryBound(to: CohereBiasEntryGPU.self)
+            ptr[0] = CohereBiasEntryGPU(token: token, bonus: bonus)
+        }
+
+        // Parity: with a bias list that does not touch rows 20/21, biased argmax picks
+        // the same row as plain argmax (21, not the double-rounded tie 20).
+        let outPlain = device.makeBuffer(length: 256, options: .storageModeShared)!
+        let outBiased = device.makeBuffer(length: 256, options: .storageModeShared)!
+        memset(outPlain.contents(), 0, 256)
+        memset(outBiased.contents(), 0, 256)
+        setSingleEntry(token: 30, bonus: 0.01)
+        let cmd = try #require(queue.makeCommandBuffer())
+        let enc = try #require(cmd.makeComputeCommandEncoder())
+        enc.setComputePipelineState(plainPSO)
+        enc.setBuffer(wBuf, offset: 0, index: 0)
+        enc.setBuffer(sBuf, offset: 0, index: 1)
+        enc.setBuffer(xBuf, offset: 0, index: 2)
+        enc.setBuffer(normWBuf, offset: 0, index: 3)
+        enc.setBuffer(outPlain, offset: 0, index: 4)
+        enc.setBuffer(suppressedBuf, offset: 0, index: 6)
+        enc.dispatchThreadgroups(
+            MTLSize(width: scoreGroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 8 * 32, height: 1, depth: 1)
+        )
+        enc.setComputePipelineState(biasedPSO)
+        enc.setBuffer(wBuf, offset: 0, index: 0)
+        enc.setBuffer(sBuf, offset: 0, index: 1)
+        enc.setBuffer(xBuf, offset: 0, index: 2)
+        enc.setBuffer(normWBuf, offset: 0, index: 3)
+        enc.setBuffer(outBiased, offset: 0, index: 4)
+        enc.setBuffer(suppressedBuf, offset: 0, index: 6)
+        enc.setBuffer(headerBuf, offset: 0, index: 7)
+        enc.setBuffer(entriesBuf, offset: 0, index: 8)
+        enc.setBuffer(unbiasedBuf, offset: 0, index: 9)
+        enc.dispatchThreadgroups(
+            MTLSize(width: scoreGroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 8 * 32, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        #expect(cmd.error == nil)
+        let plainToken = Int(0xFFFF - (outPlain.contents().load(as: UInt32.self) & 0xFFFF))
+        let biasedToken = Int(0xFFFF - (outBiased.contents().load(as: UInt32.self) & 0xFFFF))
+        #expect(plainToken == 21)
+        #expect(biasedToken == plainToken)
+
+        // The chosen token's unbiased logit and log-softmax stay unbiased even when the
+        // winning row carries a bonus (row 20 wins here only because of its +0.1 bonus).
+        setSingleEntry(token: 20, bonus: 0.1)
+        let tokensBuf = device.makeBuffer(length: 256, options: .storageModeShared)!
+        memset(tokensBuf.contents(), 0, 256)
+        let scoreCmd = try #require(queue.makeCommandBuffer())
+        let scoreEnc = try #require(scoreCmd.makeComputeCommandEncoder())
+        scoreEnc.setComputePipelineState(biasedScorePSO)
+        scoreEnc.setBuffer(wBuf, offset: 0, index: 0)
+        scoreEnc.setBuffer(sBuf, offset: 0, index: 1)
+        scoreEnc.setBuffer(xBuf, offset: 0, index: 2)
+        scoreEnc.setBuffer(normWBuf, offset: 0, index: 3)
+        scoreEnc.setBuffer(tokensBuf, offset: 0, index: 4)
+        scoreEnc.setBuffer(scorePartialsBuf, offset: 0, index: 5)
+        scoreEnc.setBuffer(suppressedBuf, offset: 0, index: 6)
+        scoreEnc.setBuffer(headerBuf, offset: 0, index: 7)
+        scoreEnc.setBuffer(entriesBuf, offset: 0, index: 8)
+        scoreEnc.setBuffer(unbiasedBuf, offset: 0, index: 9)
+        scoreEnc.dispatchThreadgroups(
+            MTLSize(width: scoreGroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 8 * 32, height: 1, depth: 1)
+        )
+        scoreEnc.endEncoding()
+        scoreCmd.commit()
+        scoreCmd.waitUntilCompleted()
+        #expect(scoreCmd.error == nil)
+        let packed = tokensBuf.contents().load(as: UInt32.self)
+        let chosenToken = Int(0xFFFF - (packed & 0xFFFF))
+        #expect(chosenToken == 20)
+
+        let partials = scorePartialsBuf.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        var maximum = -Float.infinity
+        var factor: Float = 0
+        for g in 0 ..< scoreGroups {
+            maximum = max(maximum, partials[g].x)
+            factor = max(factor, partials[g].z)
+        }
+        #expect(abs(factor - expectedInv) < 1e-5)
+        var sum: Float = 0
+        for g in 0 ..< scoreGroups where partials[g].x > -Float.infinity {
+            sum += partials[g].y * exp(partials[g].x - maximum)
+        }
+        let chosenUnbiasedLogit = unbiasedBuf.contents().assumingMemoryBound(to: Float.self)[chosenToken]
+        let gpuLogProb = chosenUnbiasedLogit - (maximum + log(sum))
+
+        var cpuUnbiased = [Float](repeating: -Float.infinity, count: vocabSize)
+        var cpuMax = -Float.infinity
+        for r in 0 ..< vocabSize {
+            let rounded = CohereBFloat16.toFloat(CohereBFloat16.fromFloat(rawAcc[r])) * factor
+            cpuUnbiased[r] = rounded
+            cpuMax = max(cpuMax, rounded)
+        }
+        var cpuSum: Float = 0
+        for r in 0 ..< vocabSize {
+            cpuSum += exp(cpuUnbiased[r] - cpuMax)
+        }
+        let cpuLogProb = cpuUnbiased[chosenToken] - (cpuMax + log(cpuSum))
+        #expect(abs(gpuLogProb - cpuLogProb) < 1e-5)
     }
 
     @available(macOS 26, iOS 26, *)
@@ -712,22 +941,9 @@ struct CohereBiasTests {
                 samples: [Float],
                 language: String?,
                 mode: String,
-                suppressing: CohereSuppressedScripts
+                suppressing: CohereSuppressedScripts,
+                bias: CohereBias?
             ) async throws -> String { "" }
-
-            func decodeWindow(
-                samples: [Float],
-                language: String?,
-                mode: String,
-                maxNewTokens: Int?,
-                stopOnRepetition: Bool,
-                captureActivations: Bool,
-                scoring: Bool,
-                suppressing: CohereSuppressedScripts
-            ) async throws -> CohereWindowResult {
-                seenWindowBiases.append(nil)
-                return CohereWindowResult(text: "hello")
-            }
 
             func decodeWindow(
                 samples: [Float],

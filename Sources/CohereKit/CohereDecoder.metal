@@ -347,7 +347,8 @@ inline void dec_bias_upsert_sorted(
 
 // Advances the GPU prefix-tree bias state by the previously chosen token (when
 // `params.has_input_token != 0`) and writes a sorted sparse `(token, bonus)` list
-// for all eligible children of the root and active nodes, plus `eos_token_id`.
+// for all eligible children of the root and active nodes, plus `eos_token_id` with
+// the best active-child bonus (never a root-only bonus).
 // Dispatched as a single 1-thread threadgroup right before `cohere_dec_norm_matvec_argmax_q8`.
 kernel void cohere_dec_bias_step(
     const device CohereBiasNode* nodes [[buffer(0)]],
@@ -443,7 +444,6 @@ kernel void cohere_dec_bias_step(
                 out_entries[out_count].token = child.token_and_count & 0xFFFFu;
                 out_entries[out_count].bonus = child.cum_bonus;
                 out_count += 1;
-                max_bonus = max(max_bonus, child.cum_bonus);
             }
         }
     }
@@ -480,7 +480,10 @@ kernel void cohere_dec_bias_step(
 // uniform positive RMS factor, unless `COHERE_BIAS` adds true-nat bonuses) rounded
 // to bfloat16 and packed above its inverted row, so `max` picks the larger logit
 // and, on a tie, the lower id. A row whose `suppressed` byte is set never competes,
-// and leaves the scoring sums too.
+// and leaves the scoring sums too. With `COHERE_BIAS`, the bias is added to the
+// scaled accumulator before the single bfloat16 rounding, so an unbonused row
+// ranks exactly as it does in the plain kernel. The scoring sums stay on the
+// unbiased logits; the chosen row's unbiased logit is written for the host.
 kernel void cohere_dec_norm_matvec_argmax_q8(
     const device uint4* w [[buffer(0)]],
     const device float* scales [[buffer(1)]],
@@ -491,6 +494,7 @@ kernel void cohere_dec_norm_matvec_argmax_q8(
     const device uchar* suppressed [[buffer(6)]],
     const device CohereBiasListHeader* bias_header [[buffer(7), function_constant(COHERE_BIAS)]],
     const device CohereBiasEntry* bias_entries [[buffer(8), function_constant(COHERE_BIAS)]],
+    device float* unbiased_logits [[buffer(9), function_constant(COHERE_BIAS)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
@@ -511,16 +515,25 @@ kernel void cohere_dec_norm_matvec_argmax_q8(
         }
         acc = simd_sum(acc) * scales[row];
         if (COHERE_BIAS) {
-            float biased = float(static_cast<bfloat>(acc)) * inv;
+            // Add the bonus in accumulator units before the one bfloat16 rounding.
+            float ranked_acc = acc;
             if (lane == 0) {
-                biased += dec_bias_lookup(bias_header, bias_entries, uint(row));
+                const float bonus = dec_bias_lookup(bias_header, bias_entries, uint(row));
+                if (bonus != 0.0f) {
+                    ranked_acc += bonus / inv;
+                }
             }
-            const bfloat rounded_logit = static_cast<bfloat>(biased);
+            const bfloat rounded_logit = static_cast<bfloat>(ranked_acc);
             const uint rounded = as_type<ushort>(rounded_logit);
             const uint ordered = (rounded & 0x8000u) ? (~rounded & 0xFFFFu) : (rounded | 0x8000u);
             best = (ordered << 16) | (0xFFFFu - uint(row));
-            logit = float(rounded_logit);
-            inv = 1.0f;
+            if (COHERE_SCORE) {
+                const float unbiased = float(static_cast<bfloat>(acc)) * inv;
+                logit = unbiased;
+                if (lane == 0) {
+                    unbiased_logits[row] = unbiased;
+                }
+            }
         } else {
             const bfloat rounded_logit = static_cast<bfloat>(acc);
             const uint rounded = as_type<ushort>(rounded_logit);

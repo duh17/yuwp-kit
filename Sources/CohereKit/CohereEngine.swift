@@ -227,28 +227,6 @@ public actor CohereEngine: CohereLiveEngine {
         )
     }
 
-    /// Transcribe 16 kHz mono Float32 samples.
-    /// - Parameters:
-    ///   - samples: 16 kHz mono Float32 PCM samples.
-    ///   - language: One of `ar de el en es fr it ja ko nl pl pt vi zh`, or `nil` (auto).
-    ///   - mode: `"clean"` or `"verbatim"` prompt slot.
-    ///   - suppressing: Scripts the decode may not write.
-    public func transcribe(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        suppressing: CohereSuppressedScripts
-    ) async throws -> String {
-        try transcription(
-            samples: samples,
-            language: language,
-            mode: mode,
-            scoring: false,
-            suppressing: suppressing,
-            bias: nil
-        ).text
-    }
-
     /// Transcribe 16 kHz mono Float32 samples with optional dictionary biasing.
     /// - Parameters:
     ///   - samples: 16 kHz mono Float32 PCM samples.
@@ -260,7 +238,7 @@ public actor CohereEngine: CohereLiveEngine {
         samples: [Float],
         language: String?,
         mode: String,
-        suppressing: CohereSuppressedScripts,
+        suppressing: CohereSuppressedScripts = [],
         bias: CohereBias?
     ) async throws -> String {
         try transcription(
@@ -274,12 +252,14 @@ public actor CohereEngine: CohereLiveEngine {
     }
 
     /// `transcribe`, plus how confident the model was: the mean log-probability of the
-    /// tokens it chose, the end-of-text token included (`CohereScoredTranscript`).
+    /// tokens it chose, the end-of-text token included (`CohereScoredTranscript`). The
+    /// score is computed on the unbiased logits even when `bias` is set, so biasing cannot
+    /// sway a language vote.
     public func transcribeScored(
         samples: [Float],
         language: String?,
         mode: String,
-        bias: CohereBias? = nil
+        bias: CohereBias?
     ) async throws -> CohereScoredTranscript {
         let result = try transcription(
             samples: samples,
@@ -368,8 +348,21 @@ public actor CohereEngine: CohereLiveEngine {
         return (CohereTokenizer.joinChunks(texts, language: normalizedLang), logProbs)
     }
 
-    /// Runs a single bounded-window encode + greedy decode pass for live dictation,
-    /// without per-token scores. Convenience for `decodeWindow(..., scoring: false)`.
+    /// Runs a single bounded-window encode + greedy decode pass for live dictation.
+    ///
+    /// - Parameters:
+    ///   - samples: 16 kHz mono Float32 PCM samples for one window (at most 35 s; live windows are ≤ 2 s).
+    ///   - language: One of `ar de el en es fr it ja ko nl pl pt vi zh` (or BCP-47 variant), or `nil` (auto).
+    ///   - mode: `"clean"` or `"verbatim"` prompt slot.
+    ///   - maxNewTokens: Upper bound on generated tokens per window.
+    ///   - stopOnRepetition: Stop early on repetition loops (`CohereDecoderRunner.isRepeating`).
+    ///   - captureActivations: When `true` and `config.alignmentHead != nil`, reads back encoder
+    ///     blocks `word_timestamp_layer` and `word_boundary_layer` as fp32 alongside the log-mel features.
+    ///   - scoring: When `true`, also returns each chosen token's log-probability in the result's
+    ///     `tokenLogProbs`. Off by default: the per-token score costs extra GPU work. With `bias`
+    ///     on, the logits and log-softmax stay unbiased so scoring matches an unbiased decode.
+    ///   - suppressing: Scripts the decode may not write.
+    ///   - bias: Optional prefix-tree dictionary bias (`nil` or weight `0` matches unbiased output bit-for-bit).
     public func decodeWindow(
         samples: [Float],
         language: String?,
@@ -377,55 +370,8 @@ public actor CohereEngine: CohereLiveEngine {
         maxNewTokens: Int? = nil,
         stopOnRepetition: Bool = true,
         captureActivations: Bool = false,
-        bias: CohereBias? = nil
-    ) async throws -> CohereWindowResult {
-        try await decodeWindow(
-            samples: samples,
-            language: language,
-            mode: mode,
-            maxNewTokens: maxNewTokens,
-            stopOnRepetition: stopOnRepetition,
-            captureActivations: captureActivations,
-            scoring: false,
-            suppressing: [],
-            bias: bias
-        )
-    }
-
-    /// Runs a single bounded-window encode + greedy decode pass for live dictation.
-    public func decodeWindow(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        maxNewTokens: Int?,
-        stopOnRepetition: Bool,
-        captureActivations: Bool,
-        scoring: Bool,
-        suppressing: CohereSuppressedScripts
-    ) async throws -> CohereWindowResult {
-        try decodeChunk(
-            samples: samples,
-            language: language,
-            mode: mode,
-            maxNewTokens: maxNewTokens,
-            stopOnRepetition: stopOnRepetition,
-            captureActivations: captureActivations,
-            scoring: scoring,
-            suppressing: suppressing,
-            bias: nil
-        )
-    }
-
-    /// Runs a single bounded-window encode + greedy decode pass with optional dictionary biasing.
-    public func decodeWindow(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        maxNewTokens: Int?,
-        stopOnRepetition: Bool,
-        captureActivations: Bool,
-        scoring: Bool,
-        suppressing: CohereSuppressedScripts,
+        scoring: Bool = false,
+        suppressing: CohereSuppressedScripts = [],
         bias: CohereBias?
     ) async throws -> CohereWindowResult {
         try decodeChunk(

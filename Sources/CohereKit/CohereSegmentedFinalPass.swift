@@ -99,6 +99,8 @@ public enum CohereSegmentedFinalPass {
     }
 
     /// Decodes each stretch on `engine` with optional dictionary biasing and joins their texts.
+    /// Candidate language scores stay on the unbiased logits, so biasing does not sway the
+    /// language vote.
     @available(iOS 26, macOS 26, *)
     public static func transcribe(
         samples: [Float],

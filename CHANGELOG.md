@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Adds dictionary biasing to `CohereKit`: `CohereBias(phrases:weight:budget:firstTokenCap:cooldown:)`
+  builds a prefix tree from up to 100 phrases (8192 UTF-8 bytes) in the main tokenizer's
+  spellings and steers greedy decoding through a GPU bias-step kernel feeding both fused
+  argmax variants. No post-pass text replacement; `nil`, empty phrases or `weight: 0`
+  match unbiased decoding bit-for-bit. End-of-text gets a bonus only inside an active
+  partial match, and completed or abandoned partial matches cool down.
+- `CohereEngine.transcribe`, `transcribeScored` and `decodeWindow`, and the `CohereLiveEngine`
+  transcribe/decodeWindow requirements, now take a required `bias: CohereBias?` (`nil` for
+  the previous behavior); `CohereLiveSession` and `CohereSegmentedFinalPass.transcribe`
+  accept the bias for live windows/pause passes and final-pass decoding. Scored
+  log-probabilities stay on the unbiased logits, so bias cannot sway a language vote.
+- `dictation-replay`: `eval` and `live` accept `--dictionary`, `--bias-weight`,
+  `--bias-budget`, `--bias-first-token-cap`, `--bias-cooldown` and `--bias-live [on|off]`
+  for the final pass and optional live windows/pause passes.
+- Rebuilt the Metal 4 metallibs for iPhone, iOS Simulator and macOS.
+
 ## 0.4.0
 
 - Adds `DictationAudio` (microphone and file audio sources, capture feed, converter and

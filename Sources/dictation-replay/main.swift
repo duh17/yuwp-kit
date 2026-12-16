@@ -644,7 +644,7 @@ func runEval(
 
     // Tiny warmup so shader/cache state is settled before timing clips.
     let warmupNoise = [Float](repeating: 0, count: CohereAudioFrontEnd.sampleRate)
-    _ = try await engine.transcribe(samples: warmupNoise, language: "en", mode: defaultMode)
+    _ = try await engine.transcribe(samples: warmupNoise, language: "en", mode: defaultMode, bias: nil)
     peakGPUAlloc = max(peakGPUAlloc, metalDevice?.currentAllocatedSize ?? 0)
 
     let manifestText = try String(contentsOfFile: manifestPath, encoding: .utf8)
@@ -859,7 +859,7 @@ func runWordTimes(
 
     // Warmup GPU & CPU BLAS paths.
     let warmupNoise = [Float](repeating: 0, count: CohereAudioFrontEnd.sampleRate)
-    _ = try await engine.decodeWindow(samples: warmupNoise, language: "en", mode: defaultMode, captureActivations: true)
+    _ = try await engine.decodeWindow(samples: warmupNoise, language: "en", mode: defaultMode, captureActivations: true, bias: nil)
 
     let manifestText = try String(contentsOfFile: manifestPath, encoding: .utf8)
     let lines = manifestText.split(whereSeparator: \.isNewline)
@@ -896,7 +896,8 @@ func runWordTimes(
                 samples: chunk,
                 language: row.language,
                 mode: mode,
-                captureActivations: true
+                captureActivations: true,
+                bias: nil
             )
             texts.append(decoded.text)
             if let window = decoded.activations {
@@ -1116,7 +1117,8 @@ func runLive(
         mode: defaultMode,
         maxNewTokens: 4,
         stopOnRepetition: true,
-        captureActivations: true
+        captureActivations: true,
+        bias: nil
     )
 
     let manifestText = try String(contentsOfFile: manifestPath, encoding: .utf8)

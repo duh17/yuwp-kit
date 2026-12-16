@@ -80,6 +80,9 @@ final class CohereDecoderRunner: @unchecked Sendable {
     /// Per argmax threadgroup `(logit max, sum of exp(logit - max), RMS factor)` for scored
     /// decodes, one block of `scoreGroups` per ring slot.
     private let scorePartialsBuf: MTLBuffer
+    /// Per-row unbiased scored logits for biased+scored decodes, one ring of `vocabSize`
+    /// floats; the host reads the chosen row's logit without a second bfloat16 rounding.
+    private let unbiasedScoreLogitsBuf: MTLBuffer
     private let scoreGroups: Int
     /// One byte per vocabulary row, all zero: the argmax mask of a decode that suppresses nothing.
     private let noSuppression: MTLBuffer
@@ -208,6 +211,7 @@ final class CohereDecoderRunner: @unchecked Sendable {
         self.positionsBuf = try alloc((maxSequenceLength + 2) * Self.posSlotStride)
         self.scoreGroups = (vocabSize + Self.argmaxSimdgroups - 1) / Self.argmaxSimdgroups
         self.scorePartialsBuf = try alloc(Self.scoreRing * scoreGroups * MemoryLayout<SIMD4<Float>>.stride)
+        self.unbiasedScoreLogitsBuf = try alloc(Self.scoreRing * vocabSize * MemoryLayout<Float>.stride)
         self.noSuppression = try alloc(vocabSize)
         memset(noSuppression.contents(), 0, noSuppression.length)
         self.biasStateBuf = try alloc(CohereBiasTree.gpuStateBytes)
@@ -216,7 +220,7 @@ final class CohereDecoderRunner: @unchecked Sendable {
 
         self.residentScratchBytes = [
             cacheKeys, cacheValues, hiddenBufA, hiddenBufB, normBuf, qkvBuf, attOutBuf, gateUpBuf, swiGLUBuf,
-            tokensBuf, positionsBuf, scorePartialsBuf, noSuppression,
+            tokensBuf, positionsBuf, scorePartialsBuf, unbiasedScoreLogitsBuf, noSuppression,
             biasStateBuf, biasHeaderBuf, biasEntriesBuf,
         ].reduce(0) { $0 + $1.length }
         self.attentionTGBytes = (config.headDim + Self.attentionSimdgroups * (config.headDim + 2)) * 4
@@ -544,7 +548,7 @@ final class CohereDecoderRunner: @unchecked Sendable {
             let packed = tokBase.load(fromByteOffset: oldest.slot * Self.tokenSlotStride, as: UInt32.self)
             let tokenID = Int(0xFFFF - (packed & 0xFFFF))
             if scoring {
-                logProbs.append(chosenLogProb(packed: packed, slot: oldest.slot))
+                logProbs.append(chosenLogProb(packed: packed, slot: oldest.slot, biased: bias != nil))
             }
             if tokenID == config.eosTokenID {
                 stoppedEarly = true
@@ -560,11 +564,11 @@ final class CohereDecoderRunner: @unchecked Sendable {
         return (generated, elapsed, logProbs)
     }
 
-    /// The chosen token's logit, unpacked from its argmax word and scaled by the RMS factor
-    /// the argmax skips, minus the log-sum-exp the scoring kernel left per threadgroup.
-    private func chosenLogProb(packed: UInt32, slot: Int) -> Float {
-        let ordered = packed >> 16
-        let bits = (ordered & 0x8000) != 0 ? ordered & 0x7FFF : ~ordered & 0xFFFF
+    /// The chosen token's unbiased logit, minus the unbiased log-sum-exp the scoring kernel
+    /// left per threadgroup. A biased decode reads the chosen row's unbiased logit from the
+    /// per-row scoring ring; an unbiased decode unpacks it from its argmax word and scales
+    /// it by the RMS factor the argmax skips.
+    private func chosenLogProb(packed: UInt32, slot: Int, biased: Bool) -> Float {
         let partials = scorePartialsBuf.contents()
             .advanced(by: (slot % Self.scoreRing) * scoreGroups * MemoryLayout<SIMD4<Float>>.stride)
             .assumingMemoryBound(to: SIMD4<Float>.self)
@@ -578,7 +582,19 @@ final class CohereDecoderRunner: @unchecked Sendable {
         for group in 0 ..< scoreGroups where partials[group].x > -Float.infinity {
             sum += partials[group].y * exp(partials[group].x - maximum)
         }
-        return Float(bitPattern: bits << 16) * factor - (maximum + log(sum))
+        let logit: Float
+        if biased {
+            let tokenID = Int(0xFFFF - (packed & 0xFFFF))
+            let slots = unbiasedScoreLogitsBuf.contents()
+                .advanced(by: (slot % Self.scoreRing) * vocabSize * MemoryLayout<Float>.stride)
+                .assumingMemoryBound(to: Float.self)
+            logit = slots[tokenID]
+        } else {
+            let ordered = packed >> 16
+            let bits = (ordered & 0x8000) != 0 ? ordered & 0x7FFF : ~ordered & 0xFFFF
+            logit = Float(bitPattern: bits << 16) * factor
+        }
+        return logit - (maximum + log(sum))
     }
 
     /// Whether the last `span` generated tokens repeat one cycle of at most `maxCycle` tokens:
@@ -891,6 +907,11 @@ final class CohereDecoderRunner: @unchecked Sendable {
         if biased {
             enc.setBuffer(biasHeaderBuf, offset: 0, index: 7)
             enc.setBuffer(biasEntriesBuf, offset: 0, index: 8)
+            enc.setBuffer(
+                unbiasedScoreLogitsBuf,
+                offset: (outputTokenSlot % Self.scoreRing) * vocabSize * MemoryLayout<Float>.stride,
+                index: 9
+            )
         }
         let sgs = Self.argmaxSimdgroups
         enc.dispatchThreadgroups(

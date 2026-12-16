@@ -16,8 +16,12 @@
 //   `(token, bonus)` entries for active children, root children, and end-of-text.
 // - Completing any spelling of phrase `p` starts a per-phrase cooldown (`cooldown` steps)
 //   suppressing all spellings of `p` via a 128-bit phrase mask (`uint4`), stopping loops.
-// - End-of-text (`eosTokenID`) receives the maximum bonus offered at that step, so
-//   biasing never pushes the decoder to invent a continuation instead of stopping.
+//   Abandoning a deep or repeated non-terminal partial match also puts that phrase on
+//   cooldown, which stops partial-match loops such as "herd herd…".
+// - End-of-text (`eosTokenID`) receives the maximum bonus among active (partial-match)
+//   node children, so biasing never pushes the decoder to invent a continuation instead of
+//   stopping. At the root with no partial match it gets no bonus, avoiding a push to stop
+//   early.
 
 import Foundation
 import Metal
@@ -575,7 +579,6 @@ struct CohereBiasStepper: Sendable {
             if hasIntersection(child.phraseMask, mask), child.cumBonus > 0 {
                 if entries.count < CohereBiasTree.maxBiasEntries {
                     entries.append(CohereBiasEntryGPU(token: UInt32(child.tokenID), bonus: child.cumBonus))
-                    maxBonus = max(maxBonus, child.cumBonus)
                 }
             }
         }

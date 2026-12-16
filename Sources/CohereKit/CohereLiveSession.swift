@@ -74,15 +74,8 @@ public protocol CohereLiveEngine: Actor {
     /// or nil when the model has none: live commits are then placed by draining at the cap.
     nonisolated var liveWordTimer: (any CohereLiveWordTiming)? { get }
 
-    /// One batch pass whose greedy decode never writes the `suppressing` scripts.
-    func transcribe(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        suppressing: CohereSuppressedScripts
-    ) async throws -> String
-
-    /// One batch pass with script suppression and optional dictionary biasing.
+    /// One batch pass whose greedy decode never writes the `suppressing` scripts, with
+    /// optional dictionary biasing (`nil` decodes unbiased).
     func transcribe(
         samples: [Float],
         language: String?,
@@ -92,20 +85,9 @@ public protocol CohereLiveEngine: Actor {
     ) async throws -> String
 
     /// One bounded-window encode + greedy decode pass that never writes the `suppressing`
-    /// scripts. When `scoring` is true, the result also carries each chosen token's
-    /// log-probability in `tokenLogProbs`.
-    func decodeWindow(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        maxNewTokens: Int?,
-        stopOnRepetition: Bool,
-        captureActivations: Bool,
-        scoring: Bool,
-        suppressing: CohereSuppressedScripts
-    ) async throws -> CohereWindowResult
-
-    /// One bounded-window encode + greedy decode pass with optional dictionary biasing.
+    /// scripts, with optional dictionary biasing (`nil` decodes unbiased). When `scoring`
+    /// is true, the result also carries each chosen token's log-probability in
+    /// `tokenLogProbs`; with bias on, those scores stay on the unbiased logits.
     func decodeWindow(
         samples: [Float],
         language: String?,
@@ -128,54 +110,6 @@ public extension CohereLiveEngine {
     nonisolated var liveWordTimer: (any CohereLiveWordTiming)? { nil }
     /// An engine without GPU weights has nothing to keep resident.
     nonisolated func refreshResidency() {}
-
-    /// One batch pass that may write any script: the final pass.
-    func transcribe(samples: [Float], language: String?, mode: String) async throws -> String {
-        try await transcribe(samples: samples, language: language, mode: mode, suppressing: [])
-    }
-
-    /// One batch pass with optional dictionary biasing and no script suppression.
-    func transcribe(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        bias: CohereBias?
-    ) async throws -> String {
-        try await transcribe(samples: samples, language: language, mode: mode, suppressing: [], bias: bias)
-    }
-
-    func transcribe(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        suppressing: CohereSuppressedScripts,
-        bias: CohereBias?
-    ) async throws -> String {
-        try await transcribe(samples: samples, language: language, mode: mode, suppressing: suppressing)
-    }
-
-    func decodeWindow(
-        samples: [Float],
-        language: String?,
-        mode: String,
-        maxNewTokens: Int?,
-        stopOnRepetition: Bool,
-        captureActivations: Bool,
-        scoring: Bool,
-        suppressing: CohereSuppressedScripts,
-        bias: CohereBias?
-    ) async throws -> CohereWindowResult {
-        try await decodeWindow(
-            samples: samples,
-            language: language,
-            mode: mode,
-            maxNewTokens: maxNewTokens,
-            stopOnRepetition: stopOnRepetition,
-            captureActivations: captureActivations,
-            scoring: scoring,
-            suppressing: suppressing
-        )
-    }
 }
 
 /// The Silero pause decision: a two-state hysteresis over 36 ms speech probabilities.

@@ -1,8 +1,8 @@
 flags: -std=metal4.0 -O2
 toolchain: Apple metal version 32023.921 (metalfe-32023.921.6)
 source: 47b49f4610d2c43fa95e1ec8c10ffff1d53b5917951fc1eb51c15af644b01146  CohereAlignmentHeads.metal
-source: 5d5d308fec46e056f7e13db79d5a83e6bfda5c251e48680b6b30d936c142bcc0  CohereDecoder.metal
+source: 2d88d239c4d7381be95e2ee0f2bd767a09750838b408f40a8968d07569fbf414  CohereDecoder.metal
 source: bd220b5b69ad3cc484df97726988c6f992ba6b4bcc16b46ef981e86b828ea28b  CohereEncoder.metal
-target: air64-apple-ios26.0  dbe9e4ab4135fb41305a6fa9fac69bdd2e9af589acbf0dcaf71742671601d2ab  Cohere-iphoneos.metallib
-target: air64-apple-ios26.0-simulator  e58c8e6c786e2301a1c0ff53b87f16293e4e9e4e62ebb25b641f9b52fbd6774d  Cohere-iphonesimulator.metallib
-target: air64-apple-macos26.0  d72c5ceedec90c7aa301e2599ba60dbc161927da6379d57f3b37c62adb4a6146  Cohere-macosx.metallib
+target: air64-apple-ios26.0  cf55d81eca11f32c23064ec06f3bd644db91af4fe8213a88327157e2715beb58  Cohere-iphoneos.metallib
+target: air64-apple-ios26.0-simulator  6315362cebf74facaca8d1fb206c537f73555e4b99fb661a85a4a165ebbf1071  Cohere-iphonesimulator.metallib
+target: air64-apple-macos26.0  38ebb0ce787d2dbf7dda1b625db4eac4aef1a88344752cdfb98cbb46452456b9  Cohere-macosx.metallib
