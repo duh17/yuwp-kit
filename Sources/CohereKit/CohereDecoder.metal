@@ -58,6 +58,46 @@ constant float FC_LOG2_BASE [[function_constant(9)]];
 // applied, from which the host reads the chosen token's log-probability.
 constant bool FC_SCORE [[function_constant(10)]];
 constant bool COHERE_SCORE = is_function_constant_defined(FC_SCORE) && FC_SCORE;
+// The biased variant of the argmax kernel applies the RMS factor before adding
+// the sparse `(token, bonus)` bias list produced by `cohere_dec_bias_step`.
+constant bool FC_BIAS [[function_constant(11)]];
+constant bool COHERE_BIAS = is_function_constant_defined(FC_BIAS) && FC_BIAS;
+
+constant uint COHERE_BIAS_MAX_ACTIVE = 64;
+constant uint COHERE_BIAS_MAX_PHRASES = 128;
+
+struct CohereBiasNode {
+    uint32_t token_and_count;
+    uint32_t child_start;
+    float cum_bonus;
+    float last_terminal_bonus;
+    uint4 phrase_mask;
+    uint4 terminal_mask;
+};
+
+struct CohereBiasParams {
+    uint32_t eos_token_id;
+    uint32_t cooldown_steps;
+    uint32_t has_input_token;
+    uint32_t max_entries;
+};
+
+struct CohereBiasEntry {
+    uint32_t token;
+    float bonus;
+};
+
+struct CohereBiasListHeader {
+    uint32_t count;
+    uint32_t _pad;
+};
+
+struct CohereBiasState {
+    uint32_t step;
+    uint32_t active_count;
+    uint32_t active_nodes[COHERE_BIAS_MAX_ACTIVE];
+    uint32_t cooldown_until[COHERE_BIAS_MAX_PHRASES];
+};
 
 constant float COHERE_LOG2E = 1.4426950408889634f;
 constant int COHERE_ATTN_NSG = 32;
@@ -209,10 +249,238 @@ kernel void cohere_dec_norm_matvec_swiglu_q8(
     }
 }
 
+inline float dec_bias_lookup(
+    const device CohereBiasListHeader* header,
+    const device CohereBiasEntry* entries,
+    uint token
+) {
+    const uint count = header->count;
+    if (count == 0) return 0.0f;
+    if (token < entries[0].token || token > entries[count - 1].token) return 0.0f;
+    uint lo = 0, hi = count;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        const uint mid_tok = entries[mid].token;
+        if (mid_tok < token) {
+            lo = mid + 1;
+        } else if (mid_tok > token) {
+            hi = mid;
+        } else {
+            return entries[mid].bonus;
+        }
+    }
+    return 0.0f;
+}
+
+inline uint4 dec_bias_active_mask(const device uint32_t* cooldown_until, uint step) {
+    uint4 mask = uint4(0);
+    for (uint w = 0; w < 4; ++w) {
+        uint word = 0;
+        for (uint b = 0; b < 32; ++b) {
+            if (cooldown_until[w * 32 + b] <= step) {
+                word |= (1u << b);
+            }
+        }
+        mask[w] = word;
+    }
+    return mask;
+}
+
+inline uint dec_bias_find_child(const device CohereBiasNode* nodes, uint node_idx, uint token) {
+    const CohereBiasNode node = nodes[node_idx];
+    const uint count = node.token_and_count >> 16;
+    if (count == 0) return 0;
+    uint lo = node.child_start;
+    uint hi = lo + count;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        const uint mid_tok = nodes[mid].token_and_count & 0xFFFFu;
+        if (mid_tok < token) {
+            lo = mid + 1;
+        } else if (mid_tok > token) {
+            hi = mid;
+        } else {
+            return mid;
+        }
+    }
+    return 0;
+}
+
+inline void dec_bias_append_unique(thread uint* list, thread uint& count, uint value) {
+    for (uint i = 0; i < count; ++i) {
+        if (list[i] == value) return;
+    }
+    if (count < COHERE_BIAS_MAX_ACTIVE) {
+        list[count++] = value;
+    }
+}
+
+inline void dec_bias_upsert_sorted(
+    device CohereBiasEntry* entries,
+    thread uint& count,
+    uint max_entries,
+    uint token,
+    float bonus
+) {
+    if (bonus <= 0.0f) return;
+    uint lo = 0, hi = count;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (entries[mid].token < token) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < count && entries[lo].token == token) {
+        entries[lo].bonus = max(entries[lo].bonus, bonus);
+        return;
+    }
+    if (count >= max_entries) return;
+    for (uint i = count; i > lo; --i) {
+        entries[i] = entries[i - 1];
+    }
+    entries[lo].token = token;
+    entries[lo].bonus = bonus;
+    count += 1;
+}
+
+// Advances the GPU prefix-tree bias state by the previously chosen token (when
+// `params.has_input_token != 0`) and writes a sorted sparse `(token, bonus)` list
+// for all eligible children of the root and active nodes, plus `eos_token_id`.
+// Dispatched as a single 1-thread threadgroup right before `cohere_dec_norm_matvec_argmax_q8`.
+kernel void cohere_dec_bias_step(
+    const device CohereBiasNode* nodes [[buffer(0)]],
+    device CohereBiasState* state [[buffer(1)]],
+    const device uint32_t* input_token [[buffer(2)]],
+    device CohereBiasListHeader* out_header [[buffer(3)]],
+    device CohereBiasEntry* out_entries [[buffer(4)]],
+    constant CohereBiasParams& params [[buffer(5)]]
+) {
+    uint step = state->step;
+    const uint4 pre_active = dec_bias_active_mask(state->cooldown_until, step);
+
+    uint next_active[COHERE_BIAS_MAX_ACTIVE];
+    uint next_count = 0;
+
+    const CohereBiasNode root = nodes[0];
+    const uint root_children = root.token_and_count >> 16;
+    const uint root_children_end = root.child_start + root_children;
+
+    if (params.has_input_token != 0) {
+        const uint chosen = 0xFFFFu - (input_token[0] & 0xFFFFu);
+        step += 1;
+        state->step = step;
+
+        uint4 completed = uint4(0);
+        uint4 advanced_phrases = uint4(0);
+        uint4 abandoned_phrases = uint4(0);
+        const uint prev_count = min(state->active_count, COHERE_BIAS_MAX_ACTIVE);
+        for (uint i = 0; i < prev_count; ++i) {
+            const uint node_idx = state->active_nodes[i];
+            const uint child_idx = dec_bias_find_child(nodes, node_idx, chosen);
+            if (child_idx != 0) {
+                const CohereBiasNode child = nodes[child_idx];
+                if (any((child.phrase_mask & pre_active) != uint4(0))) {
+                    completed |= (child.terminal_mask & pre_active);
+                    advanced_phrases |= (child.phrase_mask & pre_active);
+                    dec_bias_append_unique(next_active, next_count, child_idx);
+                }
+            } else {
+                const CohereBiasNode prev_node = nodes[node_idx];
+                const bool is_non_terminal = all(prev_node.terminal_mask == uint4(0));
+                const bool is_deep = (node_idx >= root_children_end);
+                const bool is_repeat = ((prev_node.token_and_count & 0xFFFFu) == chosen);
+                if (is_non_terminal && (is_deep || is_repeat)) {
+                    abandoned_phrases |= (prev_node.phrase_mask & pre_active);
+                }
+            }
+        }
+        const uint4 abandoned_cooldown = abandoned_phrases & ~advanced_phrases;
+        const uint4 root_eligible = pre_active & ~(completed | abandoned_cooldown);
+        const uint root_child = dec_bias_find_child(nodes, 0, chosen);
+        if (root_child != 0) {
+            const CohereBiasNode child = nodes[root_child];
+            if (any((child.phrase_mask & root_eligible) != uint4(0))) {
+                completed |= (child.terminal_mask & root_eligible);
+                dec_bias_append_unique(next_active, next_count, root_child);
+            }
+        }
+        const uint4 all_cooldown = completed | abandoned_cooldown;
+        if (params.cooldown_steps > 0 && any(all_cooldown != uint4(0))) {
+            for (uint w = 0; w < 4; ++w) {
+                uint bits = all_cooldown[w];
+                while (bits != 0) {
+                    const uint bit = ctz(bits);
+                    const uint phrase_idx = w * 32 + bit;
+                    state->cooldown_until[phrase_idx] = step + params.cooldown_steps;
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+
+    const uint4 active_mask = dec_bias_active_mask(state->cooldown_until, step);
+
+    uint kept = 0;
+    for (uint i = 0; i < next_count; ++i) {
+        const uint idx = next_active[i];
+        const CohereBiasNode n = nodes[idx];
+        const uint child_count = n.token_and_count >> 16;
+        if (child_count > 0 && any((n.phrase_mask & active_mask) != uint4(0))) {
+            state->active_nodes[kept++] = idx;
+        }
+    }
+    state->active_count = kept;
+
+    uint out_count = 0;
+    float max_bonus = 0.0f;
+
+    for (uint i = 0; i < root_children; ++i) {
+        const CohereBiasNode child = nodes[root.child_start + i];
+        if (any((child.phrase_mask & active_mask) != uint4(0)) && child.cum_bonus > 0.0f) {
+            if (out_count < params.max_entries) {
+                out_entries[out_count].token = child.token_and_count & 0xFFFFu;
+                out_entries[out_count].bonus = child.cum_bonus;
+                out_count += 1;
+                max_bonus = max(max_bonus, child.cum_bonus);
+            }
+        }
+    }
+
+    for (uint a = 0; a < kept; ++a) {
+        const CohereBiasNode parent = nodes[state->active_nodes[a]];
+        const uint p_children = parent.token_and_count >> 16;
+        for (uint i = 0; i < p_children; ++i) {
+            const CohereBiasNode child = nodes[parent.child_start + i];
+            if (any((child.phrase_mask & active_mask) != uint4(0))) {
+                const float bonus = child.cum_bonus - parent.last_terminal_bonus;
+                if (bonus > 0.0f) {
+                    dec_bias_upsert_sorted(
+                        out_entries,
+                        out_count,
+                        params.max_entries,
+                        child.token_and_count & 0xFFFFu,
+                        bonus
+                    );
+                    max_bonus = max(max_bonus, bonus);
+                }
+            }
+        }
+    }
+
+    if (max_bonus > 0.0f) {
+        dec_bias_upsert_sorted(out_entries, out_count, params.max_entries, params.eos_token_id, max_bonus);
+    }
+
+    out_header->count = out_count;
+}
+
 // The final norm, the tied LM head and the argmax: each logit (without the
-// uniform positive RMS factor) rounded to bfloat16 and packed above its inverted
-// row, so `max` picks the larger logit and, on a tie, the lower id. A row whose
-// `suppressed` byte is set never competes, and leaves the scoring sums too.
+// uniform positive RMS factor, unless `COHERE_BIAS` adds true-nat bonuses) rounded
+// to bfloat16 and packed above its inverted row, so `max` picks the larger logit
+// and, on a tie, the lower id. A row whose `suppressed` byte is set never competes,
+// and leaves the scoring sums too.
 kernel void cohere_dec_norm_matvec_argmax_q8(
     const device uint4* w [[buffer(0)]],
     const device float* scales [[buffer(1)]],
@@ -221,6 +489,8 @@ kernel void cohere_dec_norm_matvec_argmax_q8(
     device atomic_uint* y [[buffer(4)]],
     device float4* score_partials [[buffer(5), function_constant(COHERE_SCORE)]],
     const device uchar* suppressed [[buffer(6)]],
+    const device CohereBiasListHeader* bias_header [[buffer(7), function_constant(COHERE_BIAS)]],
+    const device CohereBiasEntry* bias_entries [[buffer(8), function_constant(COHERE_BIAS)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
@@ -233,18 +503,31 @@ kernel void cohere_dec_norm_matvec_argmax_q8(
     float inv = 0.0f;
     if (row < FC_N && suppressed[row] == 0) {
         float acc = 0.0f, acc2 = 0.0f, ss = 0.0f;
-        if (COHERE_SCORE) {
+        if (COHERE_SCORE || COHERE_BIAS) {
             dec_q8_rows<true, true, false>(w, x, norm_w, row, lane, acc, acc2, ss);
             inv = dec_rms_inv(ss);
         } else {
             dec_q8_rows<true, false, false>(w, x, norm_w, row, lane, acc, acc2, ss);
         }
         acc = simd_sum(acc) * scales[row];
-        const bfloat rounded_logit = static_cast<bfloat>(acc);
-        const uint rounded = as_type<ushort>(rounded_logit);
-        const uint ordered = (rounded & 0x8000u) ? (~rounded & 0xFFFFu) : (rounded | 0x8000u);
-        best = (ordered << 16) | (0xFFFFu - uint(row));
-        logit = float(rounded_logit) * inv;
+        if (COHERE_BIAS) {
+            float biased = float(static_cast<bfloat>(acc)) * inv;
+            if (lane == 0) {
+                biased += dec_bias_lookup(bias_header, bias_entries, uint(row));
+            }
+            const bfloat rounded_logit = static_cast<bfloat>(biased);
+            const uint rounded = as_type<ushort>(rounded_logit);
+            const uint ordered = (rounded & 0x8000u) ? (~rounded & 0xFFFFu) : (rounded | 0x8000u);
+            best = (ordered << 16) | (0xFFFFu - uint(row));
+            logit = float(rounded_logit);
+            inv = 1.0f;
+        } else {
+            const bfloat rounded_logit = static_cast<bfloat>(acc);
+            const uint rounded = as_type<ushort>(rounded_logit);
+            const uint ordered = (rounded & 0x8000u) ? (~rounded & 0xFFFFu) : (rounded | 0x8000u);
+            best = (ordered << 16) | (0xFFFFu - uint(row));
+            logit = float(rounded_logit) * inv;
+        }
     }
 
     threadgroup uint group_best[32];

@@ -78,6 +78,8 @@ public actor CohereEngine: CohereLiveEngine {
     public private(set) var lastTokenIDs: [[Int]] = []
     /// Argmax masks built so far, one per set of suppressed scripts.
     private var suppressionMasks: [CohereSuppressedScripts: MTLBuffer] = [:]
+    /// Last compiled GPU bias tree, reused across chunks/stretches/windows for the same take.
+    private var cachedBiasTree: (bias: CohereBias, gpuTree: CohereBiasGPUTree)?
 
     /// Loads a packed model directory produced by `CohereConverter` and prebuilds
     /// every Metal 4 compute pipeline from the metallib at `metallibURL`.
@@ -237,13 +239,56 @@ public actor CohereEngine: CohereLiveEngine {
         mode: String,
         suppressing: CohereSuppressedScripts
     ) async throws -> String {
-        try transcription(samples: samples, language: language, mode: mode, scoring: false, suppressing: suppressing).text
+        try transcription(
+            samples: samples,
+            language: language,
+            mode: mode,
+            scoring: false,
+            suppressing: suppressing,
+            bias: nil
+        ).text
+    }
+
+    /// Transcribe 16 kHz mono Float32 samples with optional dictionary biasing.
+    /// - Parameters:
+    ///   - samples: 16 kHz mono Float32 PCM samples.
+    ///   - language: One of `ar de el en es fr it ja ko nl pl pt vi zh`, or `nil` (auto).
+    ///   - mode: `"clean"` or `"verbatim"` prompt slot.
+    ///   - suppressing: Scripts the decode may not write.
+    ///   - bias: Optional prefix-tree dictionary bias (`nil` or weight `0` matches unbiased output bit-for-bit).
+    public func transcribe(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
+    ) async throws -> String {
+        try transcription(
+            samples: samples,
+            language: language,
+            mode: mode,
+            scoring: false,
+            suppressing: suppressing,
+            bias: bias
+        ).text
     }
 
     /// `transcribe`, plus how confident the model was: the mean log-probability of the
     /// tokens it chose, the end-of-text token included (`CohereScoredTranscript`).
-    public func transcribeScored(samples: [Float], language: String?, mode: String) async throws -> CohereScoredTranscript {
-        let result = try transcription(samples: samples, language: language, mode: mode, scoring: true, suppressing: [])
+    public func transcribeScored(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        bias: CohereBias? = nil
+    ) async throws -> CohereScoredTranscript {
+        let result = try transcription(
+            samples: samples,
+            language: language,
+            mode: mode,
+            scoring: true,
+            suppressing: [],
+            bias: bias
+        )
         let score = result.logProbs.isEmpty
             ? -Double.infinity
             : result.logProbs.reduce(0) { $0 + Double($1) } / Double(result.logProbs.count)
@@ -255,7 +300,8 @@ public actor CohereEngine: CohereLiveEngine {
         language: String?,
         mode: String,
         scoring: Bool,
-        suppressing: CohereSuppressedScripts
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
     ) throws -> (text: String, logProbs: [Float]) {
         try Task.checkCancellation()
         let totalStart = CFAbsoluteTimeGetCurrent()
@@ -292,7 +338,8 @@ public actor CohereEngine: CohereLiveEngine {
                 stopOnRepetition: true,
                 captureActivations: false,
                 scoring: scoring,
-                suppressing: suppressing
+                suppressing: suppressing,
+                bias: bias
             )
             logProbs += decoded.tokenLogProbs
             frontEndSec += decoded.timings.frontEndSeconds
@@ -329,7 +376,8 @@ public actor CohereEngine: CohereLiveEngine {
         mode: String,
         maxNewTokens: Int? = nil,
         stopOnRepetition: Bool = true,
-        captureActivations: Bool = false
+        captureActivations: Bool = false,
+        bias: CohereBias? = nil
     ) async throws -> CohereWindowResult {
         try await decodeWindow(
             samples: samples,
@@ -339,23 +387,12 @@ public actor CohereEngine: CohereLiveEngine {
             stopOnRepetition: stopOnRepetition,
             captureActivations: captureActivations,
             scoring: false,
-            suppressing: []
+            suppressing: [],
+            bias: bias
         )
     }
 
     /// Runs a single bounded-window encode + greedy decode pass for live dictation.
-    ///
-    /// - Parameters:
-    ///   - samples: 16 kHz mono Float32 PCM samples for one window (at most 35 s; live windows are ≤ 2 s).
-    ///   - language: One of `ar de el en es fr it ja ko nl pl pt vi zh` (or BCP-47 variant), or `nil` (auto).
-    ///   - mode: `"clean"` or `"verbatim"` prompt slot.
-    ///   - maxNewTokens: Upper bound on generated tokens per window.
-    ///   - stopOnRepetition: Stop early on repetition loops (`CohereDecoderRunner.isRepeating`).
-    ///   - captureActivations: When `true` and `config.alignmentHead != nil`, reads back encoder
-    ///     blocks `word_timestamp_layer` and `word_boundary_layer` as fp32 alongside the log-mel features.
-    ///   - scoring: When `true`, also returns each chosen token's log-probability in the result's
-    ///     `tokenLogProbs`. Off by default: the per-token score costs extra GPU work.
-    ///   - suppressing: Scripts the decode may not write.
     public func decodeWindow(
         samples: [Float],
         language: String?,
@@ -374,8 +411,52 @@ public actor CohereEngine: CohereLiveEngine {
             stopOnRepetition: stopOnRepetition,
             captureActivations: captureActivations,
             scoring: scoring,
-            suppressing: suppressing
+            suppressing: suppressing,
+            bias: nil
         )
+    }
+
+    /// Runs a single bounded-window encode + greedy decode pass with optional dictionary biasing.
+    public func decodeWindow(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        maxNewTokens: Int?,
+        stopOnRepetition: Bool,
+        captureActivations: Bool,
+        scoring: Bool,
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
+    ) async throws -> CohereWindowResult {
+        try decodeChunk(
+            samples: samples,
+            language: language,
+            mode: mode,
+            maxNewTokens: maxNewTokens,
+            stopOnRepetition: stopOnRepetition,
+            captureActivations: captureActivations,
+            scoring: scoring,
+            suppressing: suppressing,
+            bias: bias
+        )
+    }
+
+    /// The compiled GPU bias tree for `bias`, cached across chunks/stretches of the same take;
+    /// `nil` when biasing is off or has no usable phrases.
+    private func biasGPUTree(for bias: CohereBias?) throws -> CohereBiasGPUTree? {
+        guard let bias, bias.isActive else { return nil }
+        if let cached = cachedBiasTree, cached.bias == bias {
+            return cached.gpuTree
+        }
+        let tree = CohereBiasTree.build(
+            bias: bias,
+            tokenizer: tokenizer,
+            eosTokenID: config.decoder.eosTokenID
+        )
+        guard !tree.isEmpty else { return nil }
+        let gpuTree = try decoderRunner.biasGPUTree(for: tree)
+        cachedBiasTree = (bias, gpuTree)
+        return gpuTree
     }
 
     /// The argmax mask for `scripts`, built from the vocabulary on first use; nil when
@@ -399,7 +480,8 @@ public actor CohereEngine: CohereLiveEngine {
         stopOnRepetition: Bool,
         captureActivations: Bool,
         scoring: Bool,
-        suppressing: CohereSuppressedScripts
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
     ) throws -> CohereWindowResult {
         try Task.checkCancellation()
         let totalStart = CFAbsoluteTimeGetCurrent()
@@ -411,6 +493,7 @@ public actor CohereEngine: CohereLiveEngine {
             return CohereWindowResult(text: "", tokens: [], activations: nil, timings: timings)
         }
         let suppressed = try suppressionMask(suppressing)
+        let gpuBias = try biasGPUTree(for: bias)
 
         return try autoreleasepool {
             let feStart = CFAbsoluteTimeGetCurrent()
@@ -450,7 +533,8 @@ public actor CohereEngine: CohereLiveEngine {
                 maxNewTokens: maxNewTokens,
                 stopOnRepetition: stopOnRepetition,
                 scoring: scoring,
-                suppressed: suppressed
+                suppressed: suppressed,
+                bias: gpuBias
             )
 
             let text = tokenizer.decode(tokens: decoded.tokens, skipSpecialTokens: true)
@@ -480,14 +564,16 @@ public actor CohereEngine: CohereLiveEngine {
     nonisolated public func makeLiveSession(
         config: CohereLiveConfig = CohereLiveConfig(),
         language: String?,
-        mode: String = "clean"
+        mode: String = "clean",
+        bias: CohereBias? = nil
     ) -> CohereLiveSession {
         CohereLiveSession(
             engine: self,
             config: config,
             language: language,
             mode: mode,
-            wordTimer: wordTimer
+            wordTimer: wordTimer,
+            bias: bias
         )
     }
 }

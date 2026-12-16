@@ -256,14 +256,26 @@ private indirect enum CohereNormalizer: Sendable {
         }
     }
 
-    func normalize(_ text: String) -> String {
+    var hasPrepend: Bool {
+        switch self {
+        case .prepend:
+            return true
+        case .sequence(let steps):
+            return steps.contains(where: \.hasPrepend)
+        default:
+            return false
+        }
+    }
+
+    func normalize(_ text: String, skipPrepend: Bool = false) -> String {
         switch self {
         case .sequence(let steps):
-            return steps.reduce(text) { current, step in step.normalize(current) }
+            return steps.reduce(text) { current, step in step.normalize(current, skipPrepend: skipPrepend) }
         case .precompiled(let map):
             return map.normalize(text)
         case .prepend(let prefix):
-            return text.isEmpty ? "" : prefix + text
+            if skipPrepend || text.isEmpty { return text }
+            return prefix + text
         case .replaceString(let pattern, let replacement):
             return text.replacingOccurrences(of: pattern, with: replacement, options: .literal)
         case .replaceRegex(let compiled, let replacement):
@@ -593,6 +605,34 @@ public struct CohereTokenizer: Sendable {
     /// Encode text into BPE token IDs following `tokenizer.json`'s added-token splitting,
     /// normalizer pipeline, BPE merges, byte fallback (`<0xNN>`), and `fuse_unk`.
     public func encode(text: String) -> [Int] {
+        encode(text: text, skipPrepend: false)
+    }
+
+    /// Encode text either as a word-start spelling (`▁Term`) or without a leading word-start
+    /// marker (`Term`, for occurrences after punctuation, hyphens, or CJK characters).
+    func encode(_ text: String, wordStart: Bool) -> [Int] {
+        guard !text.isEmpty else { return [] }
+        if wordStart {
+            if normalizer?.hasPrepend == true {
+                return encode(text: text, skipPrepend: false)
+            }
+            if tokenID(for: "▁") != nil {
+                let prefixed = text.hasPrefix("▁") ? text : "▁" + text.replacingOccurrences(of: " ", with: "▁")
+                return encode(text: prefixed, skipPrepend: false)
+            }
+            return encode(text: text, skipPrepend: false)
+        } else {
+            if normalizer?.hasPrepend == true {
+                return encode(text: text, skipPrepend: true)
+            }
+            if tokenID(for: "▁") != nil {
+                return encode(text: text.replacingOccurrences(of: " ", with: "▁"), skipPrepend: false)
+            }
+            return encode(text: text, skipPrepend: false)
+        }
+    }
+
+    private func encode(text: String, skipPrepend: Bool) -> [Int] {
         guard !text.isEmpty else { return [] }
         let sections = splitAddedTokens(text)
         var result: [Int] = []
@@ -602,7 +642,7 @@ public struct CohereTokenizer: Sendable {
                 result.append(addedID)
                 continue
             }
-            let normalized = normalizer?.normalize(section) ?? section
+            let normalized = normalizer?.normalize(section, skipPrepend: skipPrepend) ?? section
             guard !normalized.isEmpty else { continue }
             encodeNormalized(normalized, into: &result)
         }

@@ -82,6 +82,15 @@ public protocol CohereLiveEngine: Actor {
         suppressing: CohereSuppressedScripts
     ) async throws -> String
 
+    /// One batch pass with script suppression and optional dictionary biasing.
+    func transcribe(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
+    ) async throws -> String
+
     /// One bounded-window encode + greedy decode pass that never writes the `suppressing`
     /// scripts. When `scoring` is true, the result also carries each chosen token's
     /// log-probability in `tokenLogProbs`.
@@ -94,6 +103,19 @@ public protocol CohereLiveEngine: Actor {
         captureActivations: Bool,
         scoring: Bool,
         suppressing: CohereSuppressedScripts
+    ) async throws -> CohereWindowResult
+
+    /// One bounded-window encode + greedy decode pass with optional dictionary biasing.
+    func decodeWindow(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        maxNewTokens: Int?,
+        stopOnRepetition: Bool,
+        captureActivations: Bool,
+        scoring: Bool,
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
     ) async throws -> CohereWindowResult
 
     /// Asks the GPU to keep the engine's weights resident while it expects to be used soon;
@@ -110,6 +132,49 @@ public extension CohereLiveEngine {
     /// One batch pass that may write any script: the final pass.
     func transcribe(samples: [Float], language: String?, mode: String) async throws -> String {
         try await transcribe(samples: samples, language: language, mode: mode, suppressing: [])
+    }
+
+    /// One batch pass with optional dictionary biasing and no script suppression.
+    func transcribe(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        bias: CohereBias?
+    ) async throws -> String {
+        try await transcribe(samples: samples, language: language, mode: mode, suppressing: [], bias: bias)
+    }
+
+    func transcribe(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
+    ) async throws -> String {
+        try await transcribe(samples: samples, language: language, mode: mode, suppressing: suppressing)
+    }
+
+    func decodeWindow(
+        samples: [Float],
+        language: String?,
+        mode: String,
+        maxNewTokens: Int?,
+        stopOnRepetition: Bool,
+        captureActivations: Bool,
+        scoring: Bool,
+        suppressing: CohereSuppressedScripts,
+        bias: CohereBias?
+    ) async throws -> CohereWindowResult {
+        try await decodeWindow(
+            samples: samples,
+            language: language,
+            mode: mode,
+            maxNewTokens: maxNewTokens,
+            stopOnRepetition: stopOnRepetition,
+            captureActivations: captureActivations,
+            scoring: scoring,
+            suppressing: suppressing
+        )
     }
 }
 
@@ -466,6 +531,8 @@ public actor CohereLiveSession {
     private let mode: String
     /// Scripts live steps and pause passes never write.
     private let suppressedScripts: CohereSuppressedScripts
+    /// Optional dictionary biasing applied to live steps and pause passes (off by default).
+    private let bias: CohereBias?
 
     private let stepSamples: Int
     private let windowSamples: Int
@@ -566,6 +633,8 @@ public actor CohereLiveSession {
     ///   Live steps and pause passes never write them.
     /// - Parameter pauseAudio: The take's audio, for a batch pass over each finished
     ///   pause segment; nil runs no pause passes.
+    /// - Parameter bias: Optional dictionary bias applied to live decodes and pause passes;
+    ///   `nil` (default) leaves live decoding unbiased.
     public init(
         engine: any CohereLiveEngine,
         config: CohereLiveConfig = CohereLiveConfig(),
@@ -575,7 +644,8 @@ public actor CohereLiveSession {
         wordTimer: (any CohereLiveWordTiming)? = nil,
         externalStepVeto: (any CohereLiveStepVeto)? = nil,
         voiceActivity: (any CohereLiveVoiceActivity)? = nil,
-        pauseAudio: CoherePauseAudio? = nil
+        pauseAudio: CoherePauseAudio? = nil,
+        bias: CohereBias? = nil
     ) {
         self.engine = engine
         // The session's own stream: a fresh one for each session.
@@ -589,6 +659,7 @@ public actor CohereLiveSession {
         self.language = language
         self.mode = mode
         self.suppressedScripts = suppressedScripts
+        self.bias = bias
 
         let sampleRate = Double(CohereAudioFrontEnd.sampleRate)
         self.stepSamples = max(1, Int((config.stepSec * sampleRate).rounded()))
@@ -861,7 +932,8 @@ public actor CohereLiveSession {
                 samples: samples,
                 language: nil,
                 mode: mode,
-                suppressing: suppressedScripts
+                suppressing: suppressedScripts,
+                bias: bias
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1273,7 +1345,8 @@ public actor CohereLiveSession {
             stopOnRepetition: true,
             captureActivations: wordTimer != nil,
             scoring: config.collectStepEvidence,
-            suppressing: suppressedScripts
+            suppressing: suppressedScripts,
+            bias: bias
         )
         try Task.checkCancellation()
         let hypothesis = decoded.text

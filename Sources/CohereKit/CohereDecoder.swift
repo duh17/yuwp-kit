@@ -83,6 +83,10 @@ final class CohereDecoderRunner: @unchecked Sendable {
     private let scoreGroups: Int
     /// One byte per vocabulary row, all zero: the argmax mask of a decode that suppresses nothing.
     private let noSuppression: MTLBuffer
+    /// GPU bias state, header, and sparse entry buffers (reused across biased steps).
+    private let biasStateBuf: MTLBuffer
+    private let biasHeaderBuf: MTLBuffer
+    private let biasEntriesBuf: MTLBuffer
 
     // Prebuilt compute pipelines: the step.
     private let embedNormQKVPSO: MTLComputePipelineState
@@ -94,8 +98,11 @@ final class CohereDecoderRunner: @unchecked Sendable {
     private let normSwiGLUPSO: MTLComputePipelineState
     private let residualDownPSO: MTLComputePipelineState
     private let normArgmaxPSO: MTLComputePipelineState
-    /// Built lazily on the first scored decode so engine load never compiles the scoring kernel.
+    /// Built lazily on the first scored or biased decode so engine load stays fast.
     private var normArgmaxScorePSO: MTLComputePipelineState?
+    private var normArgmaxBiasPSO: MTLComputePipelineState?
+    private var normArgmaxScoreBiasPSO: MTLComputePipelineState?
+    private var biasStepPSO: MTLComputePipelineState?
     // The prefill.
     private let rmsNormRowsPSO: MTLComputePipelineState
     private let prefillQKVPSO: MTLComputePipelineState
@@ -203,10 +210,14 @@ final class CohereDecoderRunner: @unchecked Sendable {
         self.scorePartialsBuf = try alloc(Self.scoreRing * scoreGroups * MemoryLayout<SIMD4<Float>>.stride)
         self.noSuppression = try alloc(vocabSize)
         memset(noSuppression.contents(), 0, noSuppression.length)
+        self.biasStateBuf = try alloc(CohereBiasTree.gpuStateBytes)
+        self.biasHeaderBuf = try alloc(MemoryLayout<CohereBiasListHeaderGPU>.stride)
+        self.biasEntriesBuf = try alloc(CohereBiasTree.maxBiasEntries * MemoryLayout<CohereBiasEntryGPU>.stride)
 
         self.residentScratchBytes = [
             cacheKeys, cacheValues, hiddenBufA, hiddenBufB, normBuf, qkvBuf, attOutBuf, gateUpBuf, swiGLUBuf,
             tokensBuf, positionsBuf, scorePartialsBuf, noSuppression,
+            biasStateBuf, biasHeaderBuf, biasEntriesBuf,
         ].reduce(0) { $0 + $1.length }
         self.attentionTGBytes = (config.headDim + Self.attentionSimdgroups * (config.headDim + 2)) * 4
 
@@ -278,7 +289,8 @@ final class CohereDecoderRunner: @unchecked Sendable {
         n: Int? = nil,
         residual: Bool? = nil,
         eps: Float? = nil,
-        scoring: Bool = false
+        scoring: Bool = false,
+        biased: Bool = false
     ) throws -> MTLComputePipelineState {
         let cv = MTLFunctionConstantValues()
         if let k {
@@ -295,8 +307,17 @@ final class CohereDecoderRunner: @unchecked Sendable {
             var score = true
             cv.setConstantValue(&score, type: .bool, index: 10)
         }
+        if biased {
+            var bias = true
+            cv.setConstantValue(&bias, type: .bool, index: 11)
+        }
         let fn = try library.makeFunction(name: name, constantValues: cv)
         return try device.makeComputePipelineState(function: fn)
+    }
+
+    /// Uploads a compiled prefix tree into a GPU buffer for biased decoding.
+    func biasGPUTree(for tree: CohereBiasTree) throws -> CohereBiasGPUTree {
+        try CohereBiasGPUTree(tree: tree, device: device)
     }
 
     /// An argmax mask that never picks `tokenIDs`: one byte per vocabulary row, nonzero for
@@ -322,9 +343,52 @@ final class CohereDecoderRunner: @unchecked Sendable {
             k: config.hiddenSize,
             n: vocabSize,
             eps: config.rmsNormEps,
-            scoring: true
+            scoring: true,
+            biased: false
         )
         normArgmaxScorePSO = pso
+        return pso
+    }
+
+    private func biasedArgmaxPSO(scoring: Bool) throws -> MTLComputePipelineState {
+        if scoring {
+            if let existing = normArgmaxScoreBiasPSO { return existing }
+            let pso = try Self.makePSO(
+                device: device,
+                library: library,
+                name: "cohere_dec_norm_matvec_argmax_q8",
+                k: config.hiddenSize,
+                n: vocabSize,
+                eps: config.rmsNormEps,
+                scoring: true,
+                biased: true
+            )
+            normArgmaxScoreBiasPSO = pso
+            return pso
+        } else {
+            if let existing = normArgmaxBiasPSO { return existing }
+            let pso = try Self.makePSO(
+                device: device,
+                library: library,
+                name: "cohere_dec_norm_matvec_argmax_q8",
+                k: config.hiddenSize,
+                n: vocabSize,
+                eps: config.rmsNormEps,
+                scoring: false,
+                biased: true
+            )
+            normArgmaxBiasPSO = pso
+            return pso
+        }
+    }
+
+    private func biasStepPipeline() throws -> MTLComputePipelineState {
+        if let existing = biasStepPSO { return existing }
+        guard let fn = library.makeFunction(name: "cohere_dec_bias_step") else {
+            throw CohereError.metalPipelineCreationFailed("missing cohere_dec_bias_step")
+        }
+        let pso = try device.makeComputePipelineState(function: fn)
+        biasStepPSO = pso
         return pso
     }
 
@@ -343,7 +407,8 @@ final class CohereDecoderRunner: @unchecked Sendable {
         maxNewTokens: Int? = nil,
         stopOnRepetition: Bool = true,
         scoring: Bool = false,
-        suppressed: MTLBuffer? = nil
+        suppressed: MTLBuffer? = nil,
+        bias: CohereBiasGPUTree? = nil
     ) throws -> (tokens: [Int], decoderSeconds: Double, logProbs: [Float]) {
         try Task.checkCancellation()
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -355,7 +420,16 @@ final class CohereDecoderRunner: @unchecked Sendable {
             return ([], 0, [])
         }
         precondition(prompt.count <= maxPromptTokens, "prompt longer than the model's prompt template")
-        let argmaxPSO = scoring ? try scoringArgmaxPSO() : normArgmaxPSO
+        let argmaxPSO: MTLComputePipelineState
+        let biasStep: MTLComputePipelineState?
+        if bias != nil {
+            argmaxPSO = try biasedArgmaxPSO(scoring: scoring)
+            biasStep = try biasStepPipeline()
+            memset(biasStateBuf.contents(), 0, CohereBiasTree.gpuStateBytes)
+        } else {
+            argmaxPSO = scoring ? try scoringArgmaxPSO() : normArgmaxPSO
+            biasStep = nil
+        }
         let suppressed = suppressed ?? noSuppression
 
         // Zero token slots so atomic_fetch_max starts from 0 for every generated slot.
@@ -400,7 +474,9 @@ final class CohereDecoderRunner: @unchecked Sendable {
             frames: encodedFrames,
             argmaxPSO: argmaxPSO,
             scoring: scoring,
-            suppressed: suppressed
+            suppressed: suppressed,
+            bias: bias,
+            biasStepPSO: biasStep
         )
         promptEnc.endEncoding()
         promptCmd.commit()
@@ -444,7 +520,9 @@ final class CohereDecoderRunner: @unchecked Sendable {
                     frames: encodedFrames,
                     argmaxPSO: argmaxPSO,
                     scoring: scoring,
-                    suppressed: suppressed
+                    suppressed: suppressed,
+                    bias: bias,
+                    biasStepPSO: biasStep
                 )
                 stepEnc.endEncoding()
                 stepCmd.commit()
@@ -524,7 +602,9 @@ final class CohereDecoderRunner: @unchecked Sendable {
         frames: Int,
         argmaxPSO: MTLComputePipelineState,
         scoring: Bool,
-        suppressed: MTLBuffer
+        suppressed: MTLBuffer,
+        bias: CohereBiasGPUTree?,
+        biasStepPSO: MTLComputePipelineState?
     ) {
         var curHidden = hiddenBufA
         var nextHidden = hiddenBufB
@@ -559,6 +639,9 @@ final class CohereDecoderRunner: @unchecked Sendable {
             encodePrefillProduct(enc, prefillDownPSO, layer.ffnDown, x: swiGLUBuf, residual: curHidden, y: nextHidden, rows: rows)
             swap(&curHidden, &nextHidden)
         }
+        if let bias, let biasStepPSO {
+            encodeBiasStep(enc, pso: biasStepPSO, bias: bias, inputTokenSlot: nil)
+        }
         encodeArgmax(
             enc,
             hidden: curHidden,
@@ -566,7 +649,8 @@ final class CohereDecoderRunner: @unchecked Sendable {
             outputTokenSlot: rows,
             argmaxPSO: argmaxPSO,
             scoring: scoring,
-            suppressed: suppressed
+            suppressed: suppressed,
+            biased: bias != nil
         )
     }
 
@@ -619,7 +703,9 @@ final class CohereDecoderRunner: @unchecked Sendable {
         frames: Int,
         argmaxPSO: MTLComputePipelineState,
         scoring: Bool,
-        suppressed: MTLBuffer
+        suppressed: MTLBuffer,
+        bias: CohereBiasGPUTree?,
+        biasStepPSO: MTLComputePipelineState?
     ) {
         var curHidden = hiddenBufA
         var nextHidden = hiddenBufB
@@ -682,7 +768,10 @@ final class CohereDecoderRunner: @unchecked Sendable {
             swap(&curHidden, &nextHidden)
         }
 
-        // 9. Final norm + tied LM head + atomic argmax -> tokensBuf[outputTokenSlot]
+        // 9. Optional GPU bias step + final norm + tied LM head + atomic argmax -> tokensBuf[outputTokenSlot]
+        if let bias, let biasStepPSO {
+            encodeBiasStep(enc, pso: biasStepPSO, bias: bias, inputTokenSlot: inputTokenSlot)
+        }
         encodeArgmax(
             enc,
             hidden: curHidden,
@@ -690,7 +779,8 @@ final class CohereDecoderRunner: @unchecked Sendable {
             outputTokenSlot: outputTokenSlot,
             argmaxPSO: argmaxPSO,
             scoring: scoring,
-            suppressed: suppressed
+            suppressed: suppressed,
+            biased: bias != nil
         )
     }
 
@@ -753,6 +843,31 @@ final class CohereDecoderRunner: @unchecked Sendable {
         dispatchMatvec(enc, rows: matrix.rows)
     }
 
+    private func encodeBiasStep(
+        _ enc: MTLComputeCommandEncoder,
+        pso: MTLComputePipelineState,
+        bias: CohereBiasGPUTree,
+        inputTokenSlot: Int?
+    ) {
+        var params = CohereBiasParamsGPU(
+            eosTokenID: UInt32(bias.tree.eosTokenID),
+            cooldownSteps: UInt32(bias.tree.cooldownSteps),
+            hasInputToken: inputTokenSlot != nil ? 1 : 0,
+            maxEntries: UInt32(CohereBiasTree.maxBiasEntries)
+        )
+        enc.setComputePipelineState(pso)
+        enc.setBuffer(bias.nodesBuffer, offset: 0, index: 0)
+        enc.setBuffer(biasStateBuf, offset: 0, index: 1)
+        enc.setBuffer(tokensBuf, offset: (inputTokenSlot ?? 0) * Self.tokenSlotStride, index: 2)
+        enc.setBuffer(biasHeaderBuf, offset: 0, index: 3)
+        enc.setBuffer(biasEntriesBuf, offset: 0, index: 4)
+        enc.setBytes(&params, length: MemoryLayout<CohereBiasParamsGPU>.stride, index: 5)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+        )
+    }
+
     private func encodeArgmax(
         _ enc: MTLComputeCommandEncoder,
         hidden: MTLBuffer,
@@ -760,7 +875,8 @@ final class CohereDecoderRunner: @unchecked Sendable {
         outputTokenSlot: Int,
         argmaxPSO: MTLComputePipelineState,
         scoring: Bool,
-        suppressed: MTLBuffer
+        suppressed: MTLBuffer,
+        biased: Bool
     ) {
         enc.setComputePipelineState(argmaxPSO)
         bindQuantized(enc, lmHead)
@@ -771,6 +887,10 @@ final class CohereDecoderRunner: @unchecked Sendable {
         if scoring {
             let blockBytes = scoreGroups * MemoryLayout<SIMD4<Float>>.stride
             enc.setBuffer(scorePartialsBuf, offset: (outputTokenSlot % Self.scoreRing) * blockBytes, index: 5)
+        }
+        if biased {
+            enc.setBuffer(biasHeaderBuf, offset: 0, index: 7)
+            enc.setBuffer(biasEntriesBuf, offset: 0, index: 8)
         }
         let sgs = Self.argmaxSimdgroups
         enc.dispatchThreadgroups(

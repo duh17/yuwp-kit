@@ -98,6 +98,29 @@ public enum CohereSegmentedFinalPass {
         )
     }
 
+    /// Decodes each stretch on `engine` with optional dictionary biasing and joins their texts.
+    @available(iOS 26, macOS 26, *)
+    public static func transcribe(
+        samples: [Float],
+        stretches: [CohereStretch],
+        engine: CohereEngine,
+        mode: String = "clean",
+        bias: CohereBias? = nil,
+        onStretch: (@Sendable (Int, CohereDecodedStretch) async -> Void)? = nil
+    ) async throws -> CohereSegmentedTranscript {
+        try await transcribe(
+            samples: samples,
+            stretches: stretches,
+            transcribe: { audio, language in
+                try await engine.transcribe(samples: audio, language: language, mode: mode, bias: bias)
+            },
+            transcribeScored: { audio, language in
+                try await engine.transcribeScored(samples: audio, language: language, mode: mode, bias: bias)
+            },
+            onStretch: onStretch
+        )
+    }
+
     /// The stretches' texts in order: no space between Han or kana on both sides, one
     /// space otherwise.
     public static func joined(_ texts: [String]) -> String {
