@@ -100,14 +100,7 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
     }
 
     deinit {
-        let pending = withLock { state -> (Task<Void, Never>?, URLSessionDataTask?) in
-            let pending = (state.discardTask, state.discardRequest)
-            state.discardTask = nil
-            state.discardRequest = nil
-            return pending
-        }
-        pending.0?.cancel()
-        pending.1?.cancel()
+        // A pending discard keeps running: the server must still drop the session.
         updatesContinuation.finish()
     }
 
@@ -487,7 +480,9 @@ public final class ASRStreamHTTPTransport: DictationTransport, @unchecked Sendab
         return data
     }
 
-    /// Starts a tracked best-effort `DELETE .../:id?discard=true`, cancelled on deinit.
+    /// Starts a tracked best-effort `DELETE .../:id?discard=true` on the transport's session.
+    /// The data task is created synchronously, so it never starts on a session invalidated later,
+    /// and it outlives the transport so the server drops the session even after release.
     private func fireDiscard(sessionID: String) {
         guard let discardURL = try? makeSessionURL(sessionID: sessionID, discard: true) else { return }
         var request = URLRequest(url: discardURL)
