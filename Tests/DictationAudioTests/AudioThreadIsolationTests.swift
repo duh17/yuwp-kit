@@ -8,8 +8,9 @@ import os
 /// The microphone's render block runs on Core Audio's real-time I/O thread and its delivery on
 /// the input queue's consumer thread. Built from main-actor code, a closure can inherit
 /// `@MainActor` and get a runtime executor check that traps on those threads (a device-only
-/// crash: the simulator tests never drove a real I/O thread). This drives both from a plain
-/// background thread, so a regression traps here.
+/// crash: the simulator tests never drove a real I/O thread). This smoke test drives both from a
+/// plain background thread. It can't catch that regression: Swift adds the check only where the
+/// block is passed straight to `AVAudioSinkNode`, so the block itself is `@Sendable`.
 @Suite("Dictation audio thread isolation")
 @MainActor
 struct AudioThreadIsolationTests {

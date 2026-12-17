@@ -737,7 +737,8 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
             frame.level = level
             levelContinuation.yield(frame)
         }, lost: { feed.captureLost($0) })
-        let render: AVAudioSinkNodeReceiverBlock = { timestamp, frameCount, bufferList in
+        // @Sendable: the block never takes on an actor, wherever it is written.
+        let render: AVAudioSinkNodeReceiverBlock = { @Sendable timestamp, frameCount, bufferList in
             queue.receive(
                 bufferList,
                 frames: Int(frameCount),
