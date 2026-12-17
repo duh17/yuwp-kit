@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Fixes a crash on a real device when dictation starts: the microphone's render block was built
+  on the main actor, so Swift's runtime isolation check trapped on the audio I/O thread. The
+  render and delivery closures are now formed outside the main actor.
+
 ## 0.4.0
 
 - Adds `DictationAudio` (microphone and file audio sources, capture feed, converter and
