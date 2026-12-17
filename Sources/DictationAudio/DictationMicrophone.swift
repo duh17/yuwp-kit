@@ -718,6 +718,37 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
         self.hooks = hooks
     }
 
+    /// Builds the closures that run off the main actor: the sink's render block on the real-time
+    /// I/O thread and the queue's delivery on its consumer thread. They are formed in a
+    /// nonisolated function so they don't inherit `@MainActor`: an isolated closure gets a
+    /// runtime executor check that traps on those threads.
+    nonisolated static func makeAudioPipeline(
+        format: AVAudioFormat,
+        feed: any DictationCaptureFeed,
+        spectrum: VoiceSpectrumAnalyzer,
+        firstDelivery: FirstDelivery,
+        levelContinuation: AsyncStream<DictationLevelFrame>.Continuation
+    ) throws -> (queue: DictationInputQueue, render: AVAudioSinkNodeReceiverBlock) {
+        let queue = try DictationInputQueue(format: format, deliver: { chunk, time in
+            // Spectrum always comes from the native-rate input; levels follow delivered audio.
+            var frame = spectrum.analyze(chunk)
+            guard let level = feed.feed(chunk, at: time, nativeLevel: frame.level) else { return }
+            firstDelivery.record()
+            frame.level = level
+            levelContinuation.yield(frame)
+        }, lost: { feed.captureLost($0) })
+        let render: AVAudioSinkNodeReceiverBlock = { timestamp, frameCount, bufferList in
+            queue.receive(
+                bufferList,
+                frames: Int(frameCount),
+                sampleTime: timestamp.pointee.mSampleTime,
+                hostTime: timestamp.pointee.mHostTime
+            )
+            return noErr
+        }
+        return (queue, render)
+    }
+
     /// Builds the engine, connects its input to a sink in the input's native format and starts
     /// it. `DictationInputQueue` hands the feed 100 ms chunks, and the first audio with sound at once.
     /// A start failure releases the hardware before throwing, so a fallback can take the
@@ -750,23 +781,14 @@ final class LiveMicrophoneCapture: DictationCaptureEngine {
         let spectrum = try VoiceSpectrumAnalyzer()
         let firstDelivery = FirstDelivery()
 
-        let queue = try DictationInputQueue(format: inputFormat, deliver: { chunk, time in
-            // Spectrum always comes from the native-rate input; levels follow delivered audio.
-            var frame = spectrum.analyze(chunk)
-            guard let level = feed.feed(chunk, at: time, nativeLevel: frame.level) else { return }
-            firstDelivery.record()
-            frame.level = level
-            levelContinuation.yield(frame)
-        }, lost: { feed.captureLost($0) })
-        let sink = AVAudioSinkNode { timestamp, frameCount, bufferList in
-            queue.receive(
-                bufferList,
-                frames: Int(frameCount),
-                sampleTime: timestamp.pointee.mSampleTime,
-                hostTime: timestamp.pointee.mHostTime
-            )
-            return noErr
-        }
+        let (queue, render) = try makeAudioPipeline(
+            format: inputFormat,
+            feed: feed,
+            spectrum: spectrum,
+            firstDelivery: firstDelivery,
+            levelContinuation: levelContinuation
+        )
+        let sink = AVAudioSinkNode(receiverBlock: render)
         engine.attach(sink)
         engine.connect(inputNode, to: sink, format: inputFormat)
         steps.feedMs = endStep()
